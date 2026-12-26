@@ -38,7 +38,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
     private readonly QueryInstrumentation _instrumentation;
     private readonly string _name;
     private CancellationTokenSource _cancellationTokenSource = new();
-    private readonly BehaviorSubject<InfiniteQueryState<TData, TPageParam>> _state;
+    private readonly StateStream<InfiniteQueryState<TData, TPageParam>> _state;
     private readonly Subject<FetchCommand> _command = new();
     private readonly Subject<Unit> _unsubscribed = new();
     private readonly Subject<Unit> _subscribed = new();
@@ -85,15 +85,14 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
             _pages.Add(initialData);
             _pageParams.Add(options.InitialPageParam);
             var (hasNext, hasPrev) = ComputeHasMorePages(_pages, _pageParams);
-            _state = new BehaviorSubject<InfiniteQueryState<TData, TPageParam>>(
-                InfiniteQueryState<TData, TPageParam>.CreateSuccess([.. _pages], [.. _pageParams], hasNext, hasPrev)
+            _state = new(
+                InfiniteQueryState<TData, TPageParam>.CreateSuccess([.. _pages], [.. _pageParams], hasNext, hasPrev),
+                _syncRoot
             );
         }
         else
         {
-            _state = new BehaviorSubject<InfiniteQueryState<TData, TPageParam>>(
-                InfiniteQueryState<TData, TPageParam>.CreateIdle()
-            );
+            _state = new(InfiniteQueryState<TData, TPageParam>.CreateIdle(), _syncRoot);
         }
 
         _subscriptions.Add(
@@ -200,7 +199,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
                 .DistinctUntilChanged()
                 .Subscribe(enabled =>
                 {
-                    lock (_syncRoot)
+                    using (_state.Enter())
                     {
                         if (enabled == countedAsEnabled || _disposed)
                         {
@@ -255,7 +254,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
     // throwing page-param delegate surfaces to the caller instead of faulting the command pipeline.
     public void FetchNextPage()
     {
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (_disposed || _pages.Count == 0)
             {
@@ -275,7 +274,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
 
     public void FetchPreviousPage()
     {
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (_disposed || _pages.Count == 0 || _options.GetPreviousPageParam is not { } getPreviousPageParam)
             {
@@ -295,7 +294,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
 
     public void Refetch()
     {
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (!_disposed)
             {
@@ -325,7 +324,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
             return;
         }
 
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (_disposed)
             {
@@ -404,7 +403,6 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
         _subscribed.OnCompleted();
         _subscribed.Dispose();
         cts.Dispose();
-        _state.OnCompleted();
         _state.Dispose();
     }
 
@@ -573,7 +571,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
         }
 
         // An invalidation that arrived while this run was in flight was held back; honour it now.
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (!_disposed && _isStale && _activeFetch is null && _enabledSubscriberCount > 0)
             {
@@ -585,14 +583,14 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
     /// <summary>Publishes a state of the run in progress, unless a newer run has taken over.</summary>
     private bool Publish(object fetch, InfiniteQueryState<TData, TPageParam> state)
     {
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (_disposed || !ReferenceEquals(_activeFetch, fetch))
             {
                 return false;
             }
 
-            _state.OnNext(state);
+            _state.Publish(state);
             return true;
         }
     }
@@ -609,7 +607,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
         List<TPageParam>? pageParams = null
     )
     {
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (!ReferenceEquals(_activeFetch, fetch))
             {
@@ -632,7 +630,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
                 _lastSuccessAt = _scheduler.Now;
             }
 
-            _state.OnNext(state);
+            _state.Publish(state);
             return true;
         }
     }

@@ -24,7 +24,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
     private readonly QueryInstrumentation _instrumentation;
     private readonly string _name;
     private CancellationTokenSource _cancellationTokenSource = new();
-    private readonly BehaviorSubject<QueryState<TData>> _state;
+    private readonly StateStream<QueryState<TData>> _state;
     private readonly Subject<FetchRequest> _invalidate = new();
     private readonly Subject<Unit> _unsubscribed = new();
     private readonly Subject<Unit> _subscribed = new();
@@ -69,8 +69,8 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
         _name = options.Name ?? (key.Parts.Count > 0 ? key.Parts[0].ToString() ?? "unknown" : "unknown");
 
         _state = options.InitialData is { } initial
-            ? new BehaviorSubject<QueryState<TData>>(QueryState<TData>.CreateSuccess(initial))
-            : new BehaviorSubject<QueryState<TData>>(QueryState<TData>.CreateIdle());
+            ? new(QueryState<TData>.CreateSuccess(initial), _syncRoot)
+            : new(QueryState<TData>.CreateIdle(), _syncRoot);
 
         _subscriptions.Add(
             _invalidate.Select(request => Observable.FromAsync(ct => FetchAsync(request, ct))).Switch().Subscribe()
@@ -177,7 +177,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
                 .DistinctUntilChanged()
                 .Subscribe(enabled =>
                 {
-                    lock (_syncRoot)
+                    using (_state.Enter())
                     {
                         if (enabled == countedAsEnabled || _disposed)
                         {
@@ -305,7 +305,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
 
     public void Refetch()
     {
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (!_disposed)
             {
@@ -318,7 +318,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
     {
         // Published under the lock, like every fetch state, so a write from another thread (a push
         // handler) can neither interleave with a fetch's OnNext nor hit a subject disposed by eviction.
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (_disposed)
             {
@@ -327,7 +327,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
 
             _lastSuccessAt = _scheduler.Now;
             _isStale = false;
-            _state.OnNext(QueryState<TData>.CreateSuccess(data, _state.Value.CurrentData));
+            _state.Publish(QueryState<TData>.CreateSuccess(data, _state.Value.CurrentData));
         }
     }
 
@@ -335,7 +335,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
     {
         CancellationTokenSource? superseded = null;
 
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             // A running stream would overwrite the write with its next chunk, so it is not written at all.
             if (_disposed || (_options.Stream is not null && _activeFetch is not null))
@@ -362,7 +362,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
 
             _lastSuccessAt = _scheduler.Now;
             _isStale = false;
-            _state.OnNext(QueryState<TData>.CreateSuccess(data, previous));
+            _state.Publish(QueryState<TData>.CreateSuccess(data, previous));
         }
 
         if (superseded is not null)
@@ -383,7 +383,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
 
         TaskCompletionSource completion;
 
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (_disposed)
             {
@@ -443,7 +443,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
             return;
         }
 
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (_disposed)
             {
@@ -524,7 +524,6 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
         _subscribed.OnCompleted();
         _subscribed.Dispose();
         cts.Dispose();
-        _state.OnCompleted();
         _state.Dispose();
     }
 
@@ -566,7 +565,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
         TData? lastData;
         bool showChunks;
 
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (_disposed)
             {
@@ -595,7 +594,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
 
             _activeFetch = fetch;
             _isStale = false;
-            _state.OnNext(QueryState<TData>.CreateFetching(showChunks ? null : lastData));
+            _state.Publish(QueryState<TData>.CreateFetching(showChunks ? null : lastData));
         }
 
         using var cts = linkedSource;
@@ -611,14 +610,14 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
         // Publishes a state of the fetch in progress, unless a newer fetch has taken over.
         bool Publish(QueryState<TData> state)
         {
-            lock (_syncRoot)
+            using (_state.Enter())
             {
                 if (_disposed || !ReferenceEquals(_activeFetch, fetch))
                 {
                     return false;
                 }
 
-                _state.OnNext(state);
+                _state.Publish(state);
                 return true;
             }
         }
@@ -629,7 +628,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
         // invalidates in response to it is not treated as invalidating a fetch still in flight.
         bool Settle(QueryState<TData> state, bool succeeded = false, bool refetchIfStale = true)
         {
-            lock (_syncRoot)
+            using (_state.Enter())
             {
                 if (!ReferenceEquals(_activeFetch, fetch))
                 {
@@ -649,7 +648,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
                 }
 
                 refetch = refetchIfStale && _isStale && _enabledSubscriberCount > 0;
-                _state.OnNext(state);
+                _state.Publish(state);
                 return true;
             }
         }
@@ -776,7 +775,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
 
         if (refetch)
         {
-            lock (_syncRoot)
+            using (_state.Enter())
             {
                 if (!_disposed && _isStale && _activeFetch is null)
                 {

@@ -13,7 +13,7 @@ internal abstract class MutationCore<TArgs, TData, TProgress, TState> : IDisposa
 {
     private readonly EffectiveMutationOptions<TArgs, TData, TProgress> _options;
     private readonly QueryInstrumentation _instrumentation;
-    private readonly BehaviorSubject<TState> _state;
+    private readonly StateStream<TState> _state;
     private readonly BehaviorSubject<bool> _isEnabled;
     private readonly Subject<TArgs> _execute = new();
     private readonly Subject<Unit> _cancel = new();
@@ -33,7 +33,7 @@ internal abstract class MutationCore<TArgs, TData, TProgress, TState> : IDisposa
     {
         _options = options;
         _instrumentation = instrumentation;
-        _state = new(CreateIdle());
+        _state = new(CreateIdle(), _gate);
         _isEnabled = new(options.IsEnabled);
 
         _subscriptions.Add(
@@ -89,7 +89,6 @@ internal abstract class MutationCore<TArgs, TData, TProgress, TState> : IDisposa
         _execute.OnCompleted();
         _cancel.OnCompleted();
         _isEnabled.OnCompleted();
-        _state.OnCompleted();
         _execute.Dispose();
         _cancel.Dispose();
         _isEnabled.Dispose();
@@ -223,7 +222,7 @@ internal abstract class MutationCore<TArgs, TData, TProgress, TState> : IDisposa
 
     private void Start(Run run)
     {
-        lock (_gate)
+        using (_state.Enter())
         {
             if (_disposed)
             {
@@ -232,13 +231,13 @@ internal abstract class MutationCore<TArgs, TData, TProgress, TState> : IDisposa
 
             _activeRun = run;
             _progress = default;
-            _state.OnNext(CreateRunning(default));
+            _state.Publish(CreateRunning(default));
         }
     }
 
     private AttemptProgress BeginAttempt(Run run, int attempt)
     {
-        lock (_gate)
+        using (_state.Enter())
         {
             run.Attempt = attempt;
 
@@ -252,7 +251,7 @@ internal abstract class MutationCore<TArgs, TData, TProgress, TState> : IDisposa
             )
             {
                 _progress = default;
-                _state.OnNext(CreateRunning(default));
+                _state.Publish(CreateRunning(default));
             }
         }
 
@@ -261,7 +260,7 @@ internal abstract class MutationCore<TArgs, TData, TProgress, TState> : IDisposa
 
     private void Report(Run run, int attempt, TProgress value)
     {
-        lock (_gate)
+        using (_state.Enter())
         {
             // Drops reports from an attempt that has ended: cancelled, superseded by a retry or a newer
             // execution, or already settled (the mutator may still hold its IProgress after returning).
@@ -276,13 +275,13 @@ internal abstract class MutationCore<TArgs, TData, TProgress, TState> : IDisposa
             }
 
             _progress = value;
-            _state.OnNext(CreateRunning(value));
+            _state.Publish(CreateRunning(value));
         }
     }
 
     private void Settle(Run run, Func<TProgress?, TState> createState)
     {
-        lock (_gate)
+        using (_state.Enter())
         {
             // A run superseded by a newer Execute must not publish: the newer run already drives the
             // state, and an Idle or result from the old one would stomp its Running state mid-flight.
@@ -292,7 +291,7 @@ internal abstract class MutationCore<TArgs, TData, TProgress, TState> : IDisposa
             }
 
             _activeRun = null;
-            _state.OnNext(createState(_progress));
+            _state.Publish(createState(_progress));
         }
     }
 

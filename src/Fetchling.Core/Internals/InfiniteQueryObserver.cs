@@ -7,8 +7,8 @@ internal sealed class InfiniteQueryObserver<TArgs, TData, TPageParam> : IInfinit
     private readonly EffectiveInfiniteQueryOptions<TArgs, TData, TPageParam> _options;
     private readonly IScheduler _scheduler;
     private readonly QueryInstrumentation _instrumentation;
-    private readonly BehaviorSubject<InfiniteQuery<TArgs, TData, TPageParam>?> _activeQuery = new(null);
-    private readonly BehaviorSubject<bool> _isEnabled;
+    private readonly StateStream<InfiniteQuery<TArgs, TData, TPageParam>?> _activeQuery = new(null);
+    private readonly StateStream<bool> _isEnabled;
     private readonly Subject<TArgs> _args = new();
     private readonly CompositeDisposable _subscriptions = [];
 
@@ -31,7 +31,7 @@ internal sealed class InfiniteQueryObserver<TArgs, TData, TPageParam> : IInfinit
         _cache = cache;
         _scheduler = scheduler;
         _instrumentation = instrumentation;
-        _isEnabled = new BehaviorSubject<bool>(options.IsEnabled);
+        _isEnabled = new(options.IsEnabled);
         _keyFactory = options.KeyFactory;
 
         _subscriptions.Add(_args.Subscribe(Attach));
@@ -140,9 +140,7 @@ internal sealed class InfiniteQueryObserver<TArgs, TData, TPageParam> : IInfinit
 
         _disposed = true;
         _subscriptions.Dispose();
-        _activeQuery.OnCompleted();
         _args.OnCompleted();
-        _isEnabled.OnCompleted();
         _args.Dispose();
         _isEnabled.Dispose();
         _activeQuery.Dispose();

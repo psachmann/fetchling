@@ -8,8 +8,8 @@ internal sealed class QueryObserver<TArgs, TData> : IQuery<TArgs, TData>
     private readonly Func<TArgs, QueryKey> _keyFactory;
     private readonly IScheduler _scheduler;
     private readonly QueryInstrumentation _instrumentation;
-    private readonly BehaviorSubject<Query<TArgs, TData>?> _activeQuery = new(null);
-    private readonly BehaviorSubject<bool> _isEnabled;
+    private readonly StateStream<Query<TArgs, TData>?> _activeQuery = new(null);
+    private readonly StateStream<bool> _isEnabled;
     private readonly Subject<TArgs> _args = new();
     private readonly CompositeDisposable _subscriptions = [];
 
@@ -40,7 +40,7 @@ internal sealed class QueryObserver<TArgs, TData> : IQuery<TArgs, TData>
         _cache = cache;
         _scheduler = scheduler;
         _instrumentation = instrumentation;
-        _isEnabled = new BehaviorSubject<bool>(options.IsEnabled);
+        _isEnabled = new(options.IsEnabled);
 
         _subscriptions.Add(_args.Subscribe(Attach));
 
@@ -164,9 +164,7 @@ internal sealed class QueryObserver<TArgs, TData> : IQuery<TArgs, TData>
 
         _disposed = true;
         _subscriptions.Dispose();
-        _activeQuery.OnCompleted();
         _args.OnCompleted();
-        _isEnabled.OnCompleted();
         _args.Dispose();
         _isEnabled.Dispose();
         _activeQuery.Dispose();

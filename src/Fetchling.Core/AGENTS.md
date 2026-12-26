@@ -13,6 +13,11 @@ Internal implementation is `internal sealed`; the public surface is `IQueryClien
 
 All time uses the injected `IScheduler` (`QueryClientFactory.Create` defaults to `DefaultScheduler.Instance`; tests inject `TestScheduler`).
 
+**No subscriber runs under a lock.** `Query`, `InfiniteQuery`, `MutationCore` and both observers hold their state in a `StateStream<T>`, not a `BehaviorSubject<T>` (which replays under its own lock). A subscriber may need any other lock, including one inside an Rx operator, so calling it under ours deadlocks.
+- Use `using (_state.Enter())` instead of `lock` around anything that may publish or start a fetch; plain `lock` is fine for bookkeeping. `Publish` queues inside the scope, and the outermost scope delivers after releasing the lock.
+- Every subscriber gets each state in order, one at a time. `CurrentState` can be ahead of what a busy subscriber has received.
+- The synchronous part of a fetcher still runs under `_syncRoot` when a caller starts the fetch, so `Fetching` is delivered once the fetcher has returned its task.
+
 **`Query`**
 - Fetches run through `Observable.FromAsync(...).Switch()`. **Never call the fetch routine directly**, including from `PrefetchAsync` (which joins a fetch in flight).
 - **No user code may throw out of the fetch routine**; it would fault the `Switch()` subscription and silently kill the entry.
@@ -33,7 +38,7 @@ All time uses the injected `IScheduler` (`QueryClientFactory.Create` defaults to
 
 **Mutations** (`MutationCore<TArgs,TData,TProgress,TState>` holds the engine; `Mutation<…>` variants only supply state records)
 - Order: `OnMutate → Mutator → OnSuccess/OnFailure → OnSettled`. A throwing `OnMutate` fails the run; a throwing settle callback is logged and swallowed. Nothing may escape `ExecuteAsync`, or the pipeline dies.
-- Every emission goes through one `_gate` lock and only the active run (`_activeRun`) publishes, so a superseded run or stale retry can't overwrite newer state or report late progress.
+- Every emission is published under one `_gate` lock and only the active run (`_activeRun`) publishes, so a superseded run or stale retry can't overwrite newer state or report late progress.
 - **Don't derive one mutation shape by projecting the other's states**: `UiStateBinding` dedups by reference, so a projected stream re-notifies on every replay. Use the four `Create*` factories.
 - The `IProgress<T>` given to the mutator is the engine's synchronous one. Never use `System.Progress<T>` (it posts to the `SynchronizationContext` and can report after settling).
 

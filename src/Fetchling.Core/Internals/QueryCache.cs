@@ -250,7 +250,9 @@ internal sealed class QueryCache(IScheduler scheduler, QueryInstrumentation inst
         }
 
         _entries.Clear();
+
+        // Completed but not disposed: an entry may still be delivering its last state on another thread, and
+        // OnNext after completion is ignored where after disposal it would throw.
         _entriesSubject.OnCompleted();
-        _entriesSubject.Dispose();
     }
 }
