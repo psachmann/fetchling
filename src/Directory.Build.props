@@ -50,6 +50,10 @@
     so a trim-unsafe construct otherwise surfaces as a runtime failure in a consumer's app instead
     of a build error in ours. DevTools sets it false: the cache inspector reflection-serializes
     arbitrary consumer data, which no source generation can make statically analyzable.
+
+    The target also rejects a framework reference to Microsoft.AspNetCore.App. It flows to consumers
+    through the package, and has no browser-wasm runtime pack, so Blazor WebAssembly apps fail to
+    build with NETSDK1082. Reference the individual Microsoft.AspNetCore.Components.* packages.
   -->
   <Target Name="RequireExplicitProjectProperties" BeforeTargets="Build;Pack">
     <Error
@@ -59,6 +63,10 @@
     <Error
       Condition="'$(IsAotCompatible)' == ''"
       Text="'$(MSBuildProjectName)' must set &lt;IsAotCompatible&gt; explicitly (true or false) in its own project file; there is no default."
+    />
+    <Error
+      Condition="'@(FrameworkReference->WithMetadataValue('Identity', 'Microsoft.AspNetCore.App'))' != ''"
+      Text="'$(MSBuildProjectName)' must not reference the Microsoft.AspNetCore.App framework: Blazor WebAssembly apps could not use the package. Reference the Microsoft.AspNetCore.Components.* packages instead."
     />
   </Target>
 
