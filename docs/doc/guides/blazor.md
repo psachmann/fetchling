@@ -44,6 +44,8 @@ Then add the namespace to your `_Imports.razor`:
 | `Loading` | `RenderFragment` | No | Rendered while `Idle` or `Fetching`. Defaults to nothing. |
 | `Failure` | `RenderFragment<Exception>` | No | Rendered on `Failure`. Defaults to nothing. |
 
+To show users a trace ID they can quote in an error report, call `error.TryGetTraceId(out var traceId)` inside `Failure`; see [Showing the Trace ID in the UI](observability.md#showing-the-trace-id-in-the-ui). This works in all four components.
+
 ### When to Use Suspense
 
 Use `<Suspense>` when:

@@ -118,6 +118,34 @@ fetches — it is `1` when every page succeeded first try.
 | `otel.status_code` | `Ok` on success, `Error` on failure or cancellation |
 | `error.type` | Exception type name (only on failure) |
 
+## Showing the Trace ID in the UI
+
+When a fetch or mutation fails, Fetchling remembers the trace ID of its span for the exception. Read it with
+`GetTraceId()` or `TryGetTraceId()` to give users something to quote in an error report:
+
+```html
+<Transition Query="_userQuery">
+    <Content Context="user">@user.Name</Content>
+    <Failure Context="error">
+        <p>Could not load user: @error.Message</p>
+        @if (error.TryGetTraceId(out var traceId))
+        {
+            <p>Trace ID: <code>@traceId</code></p>
+        }
+    </Failure>
+</Transition>
+```
+
+Both are extension methods on `Exception` in the `Fetchling.Core` namespace. `GetTraceId()` returns `null` when there
+is no trace ID. They work on every exception Fetchling hands out: `State.Error`, the `Failure` observable, a
+mutation's `OnFailure`, the `Failure` fragment of the Blazor components, and the `Error` property of the MVVM view models.
+
+- **Tracing must be active.** Without a listener on the `"Fetchling"` source (see
+  [Enabling OpenTelemetry](#enabling-opentelemetry)), you get the ID of the surrounding trace, such as the ASP.NET Core
+  request, or none if there is no such trace.
+- **The trace may not have been exported.** An ID also exists for traces your sampler drops.
+- **The ID belongs to that exception instance.** If you wrap the exception in your own, read the ID from the inner one.
+
 ## Metrics
 
 All metrics use the `"Fetchling"` meter name. Attach a tag filter in your metrics pipeline if needed.
