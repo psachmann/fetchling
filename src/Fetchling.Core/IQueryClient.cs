@@ -128,4 +128,53 @@ public interface IQueryClient : IDisposable
     /// <returns>The number of entries written.</returns>
     int SetData<TData>(Func<QueryKey, bool> predicate, Func<TData, TData> updater)
         where TData : class;
+
+    /// <summary>
+    /// Hands the client data that was fetched elsewhere, for example while prerendering, so the query with exactly
+    /// the given key starts with it instead of fetching. The query doesn't have to exist yet: the data waits for it,
+    /// and is dropped if none asks for it within <see cref="QueryClientOptions.CacheTime"/>.
+    /// Safe to call from any thread.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The query starts as a success and doesn't fetch on its own for
+    /// <see cref="QueryClientOptions.HydrationStaleTime"/>, or for its <c>StaleTime</c> since
+    /// <paramref name="updatedAt"/> if that lasts longer. An existing query takes the data only if it is newer than
+    /// what it holds, and not while it is fetching.
+    /// </para>
+    /// <para>
+    /// If the key turns out to belong to a query of another data type, an infinite query or a streamed query, the
+    /// data is dropped with a logged warning and the query fetches as usual.
+    /// </para>
+    /// <para>
+    /// To update a query with new data, use <see cref="SetData{TData}(QueryKey, TData)"/>. The default implementation
+    /// throws, so a custom client that wraps another one must forward this method.
+    /// </para>
+    /// </remarks>
+    /// <param name="key">The key of the query the data belongs to.</param>
+    /// <param name="data">The data.</param>
+    /// <param name="updatedAt">When the data was fetched. A time in the future counts as now.</param>
+    /// <exception cref="NotSupportedException">A custom client doesn't implement hydration.</exception>
+    void Hydrate<TData>(QueryKey key, TData data, DateTimeOffset updatedAt)
+        where TData : class => throw new NotSupportedException($"{GetType()} does not support hydration.");
+
+    /// <summary>
+    /// Like <see cref="Hydrate"/>, for an infinite query: hands the client all pages loaded so far, so
+    /// <see cref="IInfiniteQuery{TArgs,TData,TPageParam}.FetchNextPage"/> continues after them.
+    /// </summary>
+    /// <param name="key">The key of the infinite query the pages belong to.</param>
+    /// <param name="pages">The loaded pages, in order. At least one.</param>
+    /// <param name="pageParams">The page parameter each page was fetched with, in the same order.</param>
+    /// <param name="updatedAt">When the pages were fetched. A time in the future counts as now.</param>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="pages"/> is empty, or has a different length than <paramref name="pageParams"/>.
+    /// </exception>
+    /// <exception cref="NotSupportedException">A custom client doesn't implement hydration.</exception>
+    void HydrateInfinite<TData, TPageParam>(
+        QueryKey key,
+        IReadOnlyList<TData> pages,
+        IReadOnlyList<TPageParam> pageParams,
+        DateTimeOffset updatedAt
+    )
+        where TData : class => throw new NotSupportedException($"{GetType()} does not support hydration.");
 }

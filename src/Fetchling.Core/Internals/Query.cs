@@ -1,6 +1,7 @@
 namespace Fetchling.Core.Internals;
 
 using System.Reactive.Threading.Tasks;
+using System.Text.Json;
 
 internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
     where TData : class
@@ -45,6 +46,9 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
     private readonly CompositeDisposable _subscriptions = [];
     private readonly Lock _syncRoot = new();
     private DateTimeOffset? _lastSuccessAt;
+
+    // When the current data was hydrated; null once a fetch has started or the data was written since.
+    private DateTimeOffset? _hydratedAt;
     private int _subscriberCount;
 
     // Subscribers whose observer is enabled. Only these make an invalidation fetch; a disabled observer
@@ -350,6 +354,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
         };
 
         _activeFetch = fetch;
+        _hydratedAt = null;
         _isStale = false;
         _state.Publish(QueryState<TData>.CreateFetching(showChunks ? null : lastData));
 
@@ -388,6 +393,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
             }
 
             _lastSuccessAt = _scheduler.Now;
+            _hydratedAt = null;
             _isStale = false;
             _state.Publish(QueryState<TData>.CreateSuccess(data, _state.Value.CurrentData));
         }
@@ -459,6 +465,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
             }
 
             _lastSuccessAt = _scheduler.Now;
+            _hydratedAt = null;
             _isStale = false;
             _state.Publish(QueryState<TData>.CreateSuccess(data, previous));
         }
@@ -477,7 +484,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
 
     internal Task PrefetchAsync(CancellationToken ct = default)
     {
-        if (IsFresh())
+        if (IsFreshOnAttach())
         {
             return Task.CompletedTask;
         }
@@ -534,8 +541,13 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
     /// The invalidation an observer issues when it attaches to this entry. Unlike <see cref="Invalidate()"/>
     /// it respects <c>StaleTime</c> and simply joins a fetch that is already in flight.
     /// </summary>
-    internal void InvalidateOnAttach() =>
-        Invalidate(FetchTrigger.Invalidate, staleIfInFlight: false, respectStaleTime: true);
+    internal void InvalidateOnAttach()
+    {
+        if (!IsFreshOnAttach())
+        {
+            Invalidate(FetchTrigger.Invalidate, staleIfInFlight: false, respectStaleTime: true);
+        }
+    }
 
     private void Invalidate(FetchTrigger trigger, bool staleIfInFlight, bool respectStaleTime)
     {
@@ -579,6 +591,103 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
         {
             return !_isStale && _lastSuccessAt is { } last && _scheduler.Now - last < _options.StaleTime;
         }
+    }
+
+    // What an observer or prefetch starting on this entry goes by: freshly hydrated data isn't fetched again, even
+    // with a StaleTime of zero. Everything else that refetches goes by IsFresh alone.
+    private bool IsFreshOnAttach()
+    {
+        lock (_syncRoot)
+        {
+            return IsFresh()
+                || (!_isStale && _hydratedAt is { } at && _scheduler.Now - at < _options.HydrationStaleTime);
+        }
+    }
+
+    public void Hydrate(HydrationData hydration)
+    {
+        if (_options.Stream is not null)
+        {
+            _instrumentation.RecordHydrationDropped(_key, "a streamed query can't be hydrated");
+            return;
+        }
+
+        TData data;
+        TData? previous;
+
+        try
+        {
+            if (Read(hydration) is not { } read)
+            {
+                _instrumentation.RecordHydrationDropped(_key, "it doesn't match this query's type or options");
+                return;
+            }
+
+            var current = _state.Value;
+            previous = current.CurrentData ?? current.LastData;
+            data = previous is not null && _options.DataComparer.Equals(read, previous) ? previous : read;
+        }
+        catch (Exception ex)
+        {
+            _instrumentation.RecordHydrationDropped(_key, "it can't be read as this query's data", ex);
+            return;
+        }
+
+        using (_state.Enter())
+        {
+            var now = _scheduler.Now;
+
+            // The other clock may be ahead; data can't be newer than the moment it arrived.
+            var updatedAt = hydration.UpdatedAt < now ? hydration.UpdatedAt : now;
+
+            if (_disposed || _activeFetch is not null || _lastSuccessAt >= updatedAt)
+            {
+                return;
+            }
+
+            _lastSuccessAt = updatedAt;
+            _hydratedAt = now;
+            _isStale = false;
+            _state.Publish(QueryState<TData>.CreateSuccess(data, previous));
+        }
+
+        _instrumentation.RecordHydrated(_key);
+    }
+
+    private TData? Read(HydrationData hydration) =>
+        hydration switch
+        {
+            HydratedValue<TData> value => value.Data,
+            SerializedHydration { IsInfinite: false } serialized when _options.Persist is { } typeInfo =>
+                serialized.Data.Deserialize(typeInfo),
+            _ => null,
+        };
+
+    public DehydratedEntry? Dehydrate()
+    {
+        if (_options.Persist is not { } typeInfo)
+        {
+            return null;
+        }
+
+        TData? data;
+        DateTimeOffset? updatedAt;
+
+        lock (_syncRoot)
+        {
+            if (_disposed)
+            {
+                return null;
+            }
+
+            data = _state.Value.IsSuccess ? _state.Value.CurrentData : null;
+            updatedAt = _lastSuccessAt;
+        }
+
+        // Without a timestamp the data is InitialData, which the other side has in its own options.
+        return data is not null && updatedAt is { } at
+            ? new(IsInfinite: false, JsonSerializer.SerializeToUtf8Bytes(data, typeInfo), at)
+            : null;
     }
 
     public void Cancel()

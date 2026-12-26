@@ -178,8 +178,17 @@ internal sealed class InfiniteQueryObserver<TArgs, TData, TPageParam> : IInfinit
     public static EffectiveInfiniteQueryOptions<TArgs, TData, TPageParam> MergeOptions(
         InfiniteQueryOptions<TArgs, TData, TPageParam> options,
         QueryClientOptions globalOptions
-    ) =>
-        new()
+    )
+    {
+        if (options.Persist is null != options.PersistPageParam is null)
+        {
+            throw new ArgumentException(
+                $"{nameof(options.Persist)} and {nameof(options.PersistPageParam)} must be set together.",
+                nameof(options)
+            );
+        }
+
+        return new()
         {
             Fetcher = options.Fetcher,
             InitialPageParam = options.InitialPageParam,
@@ -194,5 +203,9 @@ internal sealed class InfiniteQueryObserver<TArgs, TData, TPageParam> : IInfinit
             DataComparer = options.DataComparer ?? EqualityComparer<TData>.Default,
             InitialData = options.InitialData,
             Name = options.Name,
+            Persist = options.Persist,
+            PersistPageParam = options.PersistPageParam,
+            HydrationStaleTime = globalOptions.HydrationStaleTime,
         };
+    }
 }

@@ -176,6 +176,18 @@ internal sealed partial class QueryInstrumentation(
         LogCacheDisposed(key.ToString());
     }
 
+    // ── Hydration ─────────────────────────────────────────────────────────────
+
+    internal void RecordHydrated(QueryKey key) => LogHydrated(key.ToString());
+
+    internal void RecordHydrationDropped(QueryKey key, string reason, Exception? ex = null) =>
+        LogHydrationDropped(ex, key.ToString(), reason);
+
+    internal void RecordDehydrationSkipped(QueryKey key, string reason, Exception? ex = null) =>
+        LogDehydrationSkipped(ex, key.ToString(), reason);
+
+    internal void RecordHydrationPayloadInvalid(Exception ex) => LogHydrationPayloadInvalid(ex);
+
     // ── Mutation ──────────────────────────────────────────────────────────────
 
     internal void RecordMutationStart(string name)
@@ -268,6 +280,24 @@ internal sealed partial class QueryInstrumentation(
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Cache entry for key '{QueryKey}' released on cache dispose")]
     private partial void LogCacheDisposed(string queryKey);
+
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Query for key '{QueryKey}' hydrated")]
+    private partial void LogHydrated(string queryKey);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Hydrated data for key '{QueryKey}' dropped: {Reason}. The query fetches as usual"
+    )]
+    private partial void LogHydrationDropped(Exception? exception, string queryKey, string reason);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Query for key '{QueryKey}' not persisted: {Reason}")]
+    private partial void LogDehydrationSkipped(Exception? exception, string queryKey, string reason);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Persisted queries could not be read and are ignored; the queries fetch as usual"
+    )]
+    private partial void LogHydrationPayloadInvalid(Exception exception);
 
     [LoggerMessage(Level = LogLevel.Debug, Message = "Mutation '{MutationName}' started")]
     private partial void LogMutationStarted(string mutationName);

@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Text.Json;
+
 namespace Fetchling.Core.Internals;
 
 internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
@@ -70,6 +73,9 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
     // Counts commits to _pages, so a page param resolved outside the lock can tell whether it still applies.
     private int _pagesVersion;
     private DateTimeOffset? _lastSuccessAt;
+
+    // When the current data was hydrated; null once a fetch has started or the data was written since.
+    private DateTimeOffset? _hydratedAt;
     private int _subscriberCount;
 
     // Subscribers whose observer is enabled. Only these make an invalidation fetch; a disabled observer
@@ -373,6 +379,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
         };
 
         _activeFetch = fetch;
+        _hydratedAt = null;
 
         // Only a full refetch brings the loaded pages up to date; a page fetch leaves them stale.
         if (direction == FetchDirection.RefetchAll)
@@ -429,8 +436,13 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
     /// The invalidation an observer issues when it attaches to this entry. Unlike <see cref="Invalidate()"/>
     /// it respects <c>StaleTime</c> and simply joins a run that is already in flight.
     /// </summary>
-    internal void InvalidateOnAttach() =>
-        Invalidate(FetchTrigger.Invalidate, staleIfInFlight: false, respectStaleTime: true);
+    internal void InvalidateOnAttach()
+    {
+        if (!IsFreshOnAttach())
+        {
+            Invalidate(FetchTrigger.Invalidate, staleIfInFlight: false, respectStaleTime: true);
+        }
+    }
 
     private void Invalidate(FetchTrigger trigger, bool staleIfInFlight, bool respectStaleTime)
     {
@@ -473,6 +485,179 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
             // Within StaleTime and not invalidated since: an invalidation marks pages stale however recent.
             return !_isStale && _lastSuccessAt is { } last && _scheduler.Now - last < _options.StaleTime;
         }
+    }
+
+    // What an observer or prefetch starting on this entry goes by: freshly hydrated data isn't fetched again, even
+    // with a StaleTime of zero. Everything else that refetches goes by IsFresh alone.
+    private bool IsFreshOnAttach()
+    {
+        lock (_syncRoot)
+        {
+            return IsFresh()
+                || (!_isStale && _hydratedAt is { } at && _scheduler.Now - at < _options.HydrationStaleTime);
+        }
+    }
+
+    public void Hydrate(HydrationData hydration)
+    {
+        List<TData> pages;
+        List<TPageParam> pageParams;
+        bool hasNext;
+        bool hasPrevious;
+
+        try
+        {
+            if (Read(hydration) is not (var hydratedPages, var hydratedParams))
+            {
+                _instrumentation.RecordHydrationDropped(_key, "it doesn't match this query's type or options");
+                return;
+            }
+
+            pages = hydratedPages;
+            pageParams = hydratedParams;
+            KeepEqualPages(pages);
+            (hasNext, hasPrevious) = ComputeHasMorePages(pages, pageParams);
+        }
+        catch (Exception ex)
+        {
+            _instrumentation.RecordHydrationDropped(_key, "it can't be read as this query's pages", ex);
+            return;
+        }
+
+        using (_state.Enter())
+        {
+            var now = _scheduler.Now;
+
+            // The other clock may be ahead; data can't be newer than the moment it arrived.
+            var updatedAt = hydration.UpdatedAt < now ? hydration.UpdatedAt : now;
+
+            if (_disposed || _activeFetch is not null || _lastSuccessAt >= updatedAt)
+            {
+                return;
+            }
+
+            CommitPages(pages, pageParams);
+            _lastSuccessAt = updatedAt;
+            _hydratedAt = now;
+            _isStale = false;
+            _state.Publish(
+                InfiniteQueryState<TData, TPageParam>.CreateSuccess(pages, pageParams, hasNext, hasPrevious)
+            );
+        }
+
+        _instrumentation.RecordHydrated(_key);
+    }
+
+    /// <summary>Keeps the loaded instance of every page that is equal, as a refetch does.</summary>
+    private void KeepEqualPages(List<TData> pages)
+    {
+        TData[] loaded;
+
+        lock (_syncRoot)
+        {
+            loaded = [.. _pages];
+        }
+
+        for (var i = 0; i < pages.Count && i < loaded.Length; i++)
+        {
+            if (_options.DataComparer.Equals(pages[i], loaded[i]))
+            {
+                pages[i] = loaded[i];
+            }
+        }
+    }
+
+    private (List<TData> Pages, List<TPageParam> PageParams)? Read(HydrationData hydration)
+    {
+        switch (hydration)
+        {
+            case HydratedPages<TData, TPageParam> hydrated:
+                return ([.. hydrated.Pages], [.. hydrated.PageParams]);
+
+            case SerializedHydration { IsInfinite: true } serialized
+                when _options is { Persist: { } pageInfo, PersistPageParam: { } paramInfo }:
+                var pages = new List<TData>();
+                var pageParams = new List<TPageParam>();
+
+                foreach (var page in serialized.Data.GetProperty("pages").EnumerateArray())
+                {
+                    pages.Add(page.Deserialize(pageInfo) ?? throw new JsonException("A page is null."));
+                }
+
+                foreach (var pageParam in serialized.Data.GetProperty("pageParams").EnumerateArray())
+                {
+                    // Null is a valid page param, e.g. the cursor of the first page.
+                    pageParams.Add(pageParam.Deserialize(paramInfo)!);
+                }
+
+                return pages.Count > 0 && pages.Count == pageParams.Count
+                    ? (pages, pageParams)
+                    : throw new JsonException("Pages and page params don't match.");
+
+            default:
+                return null;
+        }
+    }
+
+    public DehydratedEntry? Dehydrate()
+    {
+        if (_options is not { Persist: { } pageInfo, PersistPageParam: { } paramInfo })
+        {
+            return null;
+        }
+
+        TData[] pages;
+        TPageParam[] pageParams;
+        DateTimeOffset updatedAt;
+
+        lock (_syncRoot)
+        {
+            // Without a timestamp the page is InitialData, which the other side has in its own options.
+            if (_disposed || !_state.Value.IsSuccess || _pages.Count == 0 || _lastSuccessAt is not { } at)
+            {
+                return null;
+            }
+
+            pages = [.. _pages];
+            pageParams = [.. _pageParams];
+            updatedAt = at;
+        }
+
+        var buffer = new ArrayBufferWriter<byte>();
+
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            writer.WriteStartArray("pages");
+
+            foreach (var page in pages)
+            {
+                JsonSerializer.Serialize(writer, page, pageInfo);
+            }
+
+            writer.WriteEndArray();
+            writer.WriteStartArray("pageParams");
+
+            foreach (var pageParam in pageParams)
+            {
+                JsonSerializer.Serialize(writer, pageParam, paramInfo);
+            }
+
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+        }
+
+        return new(IsInfinite: true, buffer.WrittenSpan.ToArray(), updatedAt);
+    }
+
+    /// <summary>Replaces the loaded pages. Called under <see cref="_syncRoot"/>.</summary>
+    private void CommitPages(List<TData> pages, List<TPageParam> pageParams)
+    {
+        _pages.Clear();
+        _pages.AddRange(pages);
+        _pageParams.Clear();
+        _pageParams.AddRange(pageParams);
+        _pagesVersion++;
     }
 
     public void Cancel()
@@ -682,11 +867,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
 
             if (pages is not null && pageParams is not null)
             {
-                _pages.Clear();
-                _pages.AddRange(pages);
-                _pageParams.Clear();
-                _pageParams.AddRange(pageParams);
-                _pagesVersion++;
+                CommitPages(pages, pageParams);
                 _lastSuccessAt = _scheduler.Now;
             }
 
