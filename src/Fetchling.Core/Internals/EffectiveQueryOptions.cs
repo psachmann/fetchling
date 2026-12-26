@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization.Metadata;
+
 namespace Fetchling.Core.Internals;
 
 internal sealed record EffectiveQueryOptions<TArgs, TData>
@@ -20,6 +22,10 @@ internal sealed record EffectiveQueryOptions<TArgs, TData>
     public required TData? InitialData { get; init; }
 
     public required string? Name { get; init; }
+
+    public JsonTypeInfo<TData>? Persist { get; init; }
+
+    public TimeSpan HydrationStaleTime { get; init; }
 
     /// <summary>Set for streamed queries only; <c>null</c> means <see cref="Fetcher"/> is used.</summary>
     public StreamedFetch<TArgs, TData>? Stream { get; init; }

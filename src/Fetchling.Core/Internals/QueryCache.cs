@@ -22,11 +22,15 @@ internal sealed class QueryCache : IDisposable
         _scheduler = scheduler;
         _instrumentation = instrumentation;
         _entriesStream = new([], _evictionLock);
+        Hydration = new(scheduler);
     }
 
     public IObservable<IReadOnlyList<IQueryCacheEntry>> Entries => _entriesStream.AsObservable();
 
     public bool IsDisposed => _disposed;
+
+    /// <summary>Hydrated data waiting for its entry; <see cref="GetOrCreate{TEntry}"/> hands it over.</summary>
+    public HydrationStore Hydration { get; }
 
     private void PublishEntries()
     {
@@ -104,7 +108,21 @@ internal sealed class QueryCache : IDisposable
             PublishEntries();
         }
 
+        ClaimHydration(result);
+
         return result;
+    }
+
+    /// <summary>
+    /// Hands <paramref name="entry"/> the hydrated data waiting for its key, if any. Whoever adds data to
+    /// <see cref="Hydration"/> calls this for entries that exist already, so neither order can miss the other.
+    /// </summary>
+    public void ClaimHydration(ICacheEntry entry)
+    {
+        if (Hydration.Take(entry.Key) is { } hydration)
+        {
+            entry.Hydrate(hydration);
+        }
     }
 
     /// <summary>
@@ -245,6 +263,7 @@ internal sealed class QueryCache : IDisposable
         }
 
         _disposed = true;
+        Hydration.Dispose();
 
         foreach (var subscription in _pendingRemovals.Values)
         {

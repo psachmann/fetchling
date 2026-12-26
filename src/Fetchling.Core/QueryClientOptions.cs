@@ -19,6 +19,20 @@ public sealed record QueryClientOptions
     public TimeSpan CacheTime { get; set; } = TimeSpan.FromMinutes(5);
 
     /// <summary>
+    /// How long hydrated data counts as fresh for a query that starts using it, even if its <see cref="StaleTime"/>
+    /// is shorter. Without this, data handed over from a prerender would be fetched again right away.
+    /// Defaults to 10 seconds.
+    /// </summary>
+    /// <remarks>
+    /// Measured from the moment the data is hydrated, on this client's clock, so it doesn't depend on the clock of
+    /// the machine that fetched it. It only has to last until the page's queries have started. Refetch intervals,
+    /// <see cref="IQueryClient.InvalidateStale"/> and explicit invalidations are not held back by it. Only affects
+    /// data passed to <see cref="IQueryClient.Hydrate"/>, <see cref="IQueryClient.HydrateInfinite"/> or
+    /// <see cref="Hydration.IQueryCachePersistence.Hydrate"/>.
+    /// </remarks>
+    public TimeSpan HydrationStaleTime { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
     /// When set, queries automatically re-fetch at this interval while they have active subscribers.
     /// <c>null</c> disables automatic re-fetching. Must be a positive duration when set.
     /// </summary>
@@ -68,6 +82,15 @@ public sealed record QueryClientOptions
                 nameof(CacheTime),
                 CacheTime,
                 $"{nameof(CacheTime)} must not be negative."
+            );
+        }
+
+        if (HydrationStaleTime < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(HydrationStaleTime),
+                HydrationStaleTime,
+                $"{nameof(HydrationStaleTime)} must not be negative."
             );
         }
 

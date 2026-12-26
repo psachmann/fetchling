@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization.Metadata;
+
 namespace Fetchling.Core;
 
 /// <summary>
@@ -80,6 +82,19 @@ public sealed record InfiniteQueryOptions<TArgs, TData, TPageParam>
     /// <see cref="IInfiniteQuery{TArgs,TData,TPageParam}.FetchNextPage"/>.
     /// </summary>
     public TData? InitialData { get; init; }
+
+    /// <summary>
+    /// Opts this query in to being persisted, for example from a prerender to the interactive app, and tells how to
+    /// serialize a page. Requires <see cref="PersistPageParam"/>. Defaults to <c>null</c>: not persisted.
+    /// </summary>
+    /// <remarks>
+    /// Persisted data can end up in the page's HTML, where the user can read it. Only opt in queries whose complete
+    /// data may be sent to the browser, not just the part that is displayed.
+    /// </remarks>
+    public JsonTypeInfo<TData>? Persist { get; init; }
+
+    /// <summary>How to serialize a page parameter. Set it together with <see cref="Persist"/>.</summary>
+    public JsonTypeInfo<TPageParam>? PersistPageParam { get; init; }
 
     /// <summary>
     /// A short, low-cardinality name used to tag metrics for this query (e.g. <c>"users"</c>, <c>"todos"</c>).

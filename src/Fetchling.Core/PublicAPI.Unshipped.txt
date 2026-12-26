@@ -1,4 +1,19 @@
 #nullable enable
 Fetchling.Core.ExceptionTraceExtensions
+Fetchling.Core.Hydration.IQueryCachePersistence
+Fetchling.Core.Hydration.IQueryCachePersistence.Dehydrate() -> byte[]?
+Fetchling.Core.Hydration.IQueryCachePersistence.Hydrate(System.ReadOnlyMemory<byte> payload) -> void
+Fetchling.Core.IQueryClient.Hydrate<TData>(Fetchling.Core.QueryKey! key, TData! data, System.DateTimeOffset updatedAt) -> void
+Fetchling.Core.IQueryClient.HydrateInfinite<TData, TPageParam>(Fetchling.Core.QueryKey! key, System.Collections.Generic.IReadOnlyList<TData!>! pages, System.Collections.Generic.IReadOnlyList<TPageParam>! pageParams, System.DateTimeOffset updatedAt) -> void
+Fetchling.Core.InfiniteQueryOptions<TArgs, TData, TPageParam>.Persist.get -> System.Text.Json.Serialization.Metadata.JsonTypeInfo<TData!>?
+Fetchling.Core.InfiniteQueryOptions<TArgs, TData, TPageParam>.Persist.init -> void
+Fetchling.Core.InfiniteQueryOptions<TArgs, TData, TPageParam>.PersistPageParam.get -> System.Text.Json.Serialization.Metadata.JsonTypeInfo<TPageParam>?
+Fetchling.Core.InfiniteQueryOptions<TArgs, TData, TPageParam>.PersistPageParam.init -> void
+Fetchling.Core.QueryClientOptions.HydrationStaleTime.get -> System.TimeSpan
+Fetchling.Core.QueryClientOptions.HydrationStaleTime.set -> void
+Fetchling.Core.QueryClientPersistenceExtensions
+Fetchling.Core.QueryOptions<TArgs, TData>.Persist.get -> System.Text.Json.Serialization.Metadata.JsonTypeInfo<TData!>?
+Fetchling.Core.QueryOptions<TArgs, TData>.Persist.init -> void
 static Fetchling.Core.ExceptionTraceExtensions.GetTraceId(this System.Exception! exception) -> string?
 static Fetchling.Core.ExceptionTraceExtensions.TryGetTraceId(this System.Exception! exception, out string? traceId) -> bool
+static Fetchling.Core.QueryClientPersistenceExtensions.TryGetPersistence(this Fetchling.Core.IQueryClient! client, out Fetchling.Core.Hydration.IQueryCachePersistence? persistence) -> bool

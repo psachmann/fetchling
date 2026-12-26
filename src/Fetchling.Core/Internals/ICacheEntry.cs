@@ -22,4 +22,17 @@ internal interface ICacheEntry : IQueryCacheEntry, IDisposable
     /// invalidated) — what <see cref="IQueryClient.InvalidateStale"/> does for each matching entry.
     /// </summary>
     public void InvalidateIfStale();
+
+    /// <summary>
+    /// Takes over data fetched elsewhere, unless the entry is fetching or already holds data as recent. Data that
+    /// doesn't fit the entry is dropped with a logged warning, never thrown: hydration only saves a fetch, so it
+    /// must not break a query that works without it.
+    /// </summary>
+    public void Hydrate(HydrationData hydration);
+
+    /// <summary>
+    /// Serializes the entry's data, or returns <c>null</c> when it didn't opt in or has no successfully fetched
+    /// data. Throws what the serializer throws.
+    /// </summary>
+    public DehydratedEntry? Dehydrate();
 }

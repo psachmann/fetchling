@@ -32,6 +32,17 @@ public class QueryClientOptionsTests
     }
 
     [Test]
+    public async Task Validate_NegativeHydrationStaleTime_ThrowsArgumentOutOfRangeException()
+    {
+        var options = new QueryClientOptions { HydrationStaleTime = TimeSpan.FromSeconds(-1) };
+
+        var act = () => options.Validate();
+
+        var ex = await Assert.That(act).ThrowsException().And.IsTypeOf<ArgumentOutOfRangeException>();
+        await Assert.That(ex?.ParamName).IsEqualTo(nameof(QueryClientOptions.HydrationStaleTime));
+    }
+
+    [Test]
     public async Task Validate_ZeroRefetchInterval_ThrowsArgumentOutOfRangeException()
     {
         var options = new QueryClientOptions { RefetchInterval = TimeSpan.Zero };

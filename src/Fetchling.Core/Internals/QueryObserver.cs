@@ -186,6 +186,8 @@ internal sealed class QueryObserver<TArgs, TData> : IQuery<TArgs, TData>
             DataComparer = options.DataComparer ?? EqualityComparer<TData>.Default,
             InitialData = options.InitialData,
             Name = options.Name,
+            Persist = options.Persist,
+            HydrationStaleTime = globalOptions.HydrationStaleTime,
         };
     }
 

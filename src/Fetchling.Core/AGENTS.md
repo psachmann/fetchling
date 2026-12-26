@@ -7,7 +7,7 @@ Internal implementation is `internal sealed`; the public surface is `IQueryClien
 - `QueryClient` owns a `QueryCache`. `CreateQuery` / `CreateStreamedQuery` return a `QueryObserver`, `CreateInfiniteQuery` an `InfiniteQueryObserver`, `CreateMutation` a `Mutation`.
 - **Observer vs entry.** `QueryObserver` is a key-switching proxy (each `SetArgs` derives a `QueryKey` and switches to the matching cached `Query`), so observers with equal args share one `Query`. `InfiniteQueryObserver` / `InfiniteQuery` follow the same split and the same semantics.
 - `QueryCache` holds entries in one `ConcurrentDictionary`, generic over `ICacheEntry`. A key already held by a different entry shape throws `InvalidOperationException`. Eviction is an `Observable.Timer` on the `IScheduler`, started for any entry without subscribers (prefetched ones too) and cancelled when one joins. An observer whose entry was evicted re-attaches on next use (`QueryObserver.Active`).
-- **Inspection split.** Consumer-facing: public `IQueryCacheEntry` (read-only live view + `Refetch`/`Invalidate`/`Cancel`; no `Dispose`, no Rx types, doesn't extend `IQuery`). Lifecycle: internal `ICacheEntry` (`StateChanged`/`Subscribed`/`Unsubscribed`), implemented only by `Query` and `InfiniteQuery`. Keep this split for any new query type. Consumers reach the inspector via `client.TryGetInspector(out var inspector)`; no `InternalsVisibleTo`.
+- **Inspection split.** Consumer-facing: public `IQueryCacheEntry` (read-only live view + `Refetch`/`Invalidate`/`Cancel`; no `Dispose`, no Rx types, doesn't extend `IQuery`). Lifecycle: internal `ICacheEntry` (`StateChanged`/`Subscribed`/`Unsubscribed`), implemented only by `Query` and `InfiniteQuery`. Keep this split for any new query type. Consumers reach the inspector via `client.TryGetInspector(out var inspector)` (and persistence via `TryGetPersistence`); no `InternalsVisibleTo`.
 
 ## Invariants (breaking these causes bugs)
 
@@ -39,6 +39,14 @@ All time uses the injected `IScheduler` (`QueryClientFactory.Create` defaults to
 **`InfiniteQuery`**
 - `FetchNextPage` / `FetchPreviousPage` resolve their page param *before* claiming the run, so a no-op never cancels the run in flight and a throwing delegate surfaces to the caller, not the pipeline.
 - A run builds its result from its snapshot and commits `_pages` only in `Settle`, while it still owns the entry. `RefetchAll` runs under a single fetch span.
+
+**Hydration** (`IQueryClient.Hydrate` / `HydrateInfinite` with objects, `IQueryCachePersistence` with a serialized payload)
+- Data waits in `QueryCache.Hydration` until `GetOrCreate` hands it to its entry (`ICacheEntry.Hydrate`), before the observer's `InvalidateOnAttach`. Whoever adds data also calls `ClaimHydration` for live entries, *after* adding it, so a concurrent attach can't miss it.
+- It only saves a fetch, so nothing about it may throw into a query: data that doesn't fit is dropped with a warning. An entry that is fetching, or holds data as recent, is left alone.
+- `HydrationStaleTime` counts from `_hydratedAt` (this client's clock) and only holds back `InvalidateOnAttach` and `PrefetchAsync`, via `IsFreshOnAttach`. Starting a fetch or writing data ends it.
+- Payload data stays a `JsonElement` until claimed, as only the query's options know its type (`Persist`). Keys go through `QueryKeyEncoder`, never `QueryKey.ToString()`, which is ambiguous.
+- `Persist` is opt-in per query because payloads can be readable in the browser. Never persist an entry without it.
+- Changing the payload format needs a new `HydrationPayload.Version`: server and browser can run different builds.
 
 **Mutations** (`MutationCore<TArgs,TData,TProgress,TState>` holds the engine; `Mutation<…>` variants only supply state records)
 - Order: `OnMutate → Mutator → OnSuccess/OnFailure → OnSettled`. A throwing `OnMutate` fails the run; a throwing settle callback is logged and swallowed. Nothing may escape `ExecuteAsync`, or the pipeline dies.

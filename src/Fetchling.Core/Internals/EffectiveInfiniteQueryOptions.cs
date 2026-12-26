@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization.Metadata;
+
 namespace Fetchling.Core.Internals;
 
 internal sealed record EffectiveInfiniteQueryOptions<TArgs, TData, TPageParam>
@@ -31,4 +33,10 @@ internal sealed record EffectiveInfiniteQueryOptions<TArgs, TData, TPageParam>
     public required TData? InitialData { get; init; }
 
     public required string? Name { get; init; }
+
+    public JsonTypeInfo<TData>? Persist { get; init; }
+
+    public JsonTypeInfo<TPageParam>? PersistPageParam { get; init; }
+
+    public TimeSpan HydrationStaleTime { get; init; }
 }

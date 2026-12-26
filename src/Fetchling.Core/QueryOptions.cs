@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization.Metadata;
+
 namespace Fetchling.Core;
 
 /// <summary>
@@ -64,4 +66,14 @@ public sealed record QueryOptions<TArgs, TData>
     /// (reference equality for classes, value equality for records and primitives).
     /// </summary>
     public IEqualityComparer<TData>? DataComparer { get; init; }
+
+    /// <summary>
+    /// Opts this query in to being persisted, for example from a prerender to the interactive app, and tells how to
+    /// serialize its data, e.g. <c>AppJsonContext.Default.UserDto</c>. Defaults to <c>null</c>: not persisted.
+    /// </summary>
+    /// <remarks>
+    /// Persisted data can end up in the page's HTML, where the user can read it. Only opt in queries whose complete
+    /// data may be sent to the browser, not just the part that is displayed.
+    /// </remarks>
+    public JsonTypeInfo<TData>? Persist { get; init; }
 }
