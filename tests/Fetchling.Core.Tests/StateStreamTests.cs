@@ -43,6 +43,36 @@ public class StateStreamTests
     }
 
     [Test]
+    public async Task Defer_RunsAfterDelivery_InOrder_AndNeverNested()
+    {
+        using var sut = new StateStream<int>(0);
+        var log = new List<string>();
+        using var sub = sut.Skip(1).Subscribe(value => log.Add($"value {value}"));
+
+        using (sut.Enter())
+        {
+            sut.Defer(() =>
+            {
+                log.Add("first begins");
+                using (sut.Enter())
+                {
+                    sut.Defer(() => log.Add("second"));
+                    sut.Publish(2);
+                }
+                log.Add("first ends");
+            });
+            sut.Publish(1);
+        }
+
+        await Assert
+            .That(log)
+            .IsEquivalentTo(
+                ["value 1", "first begins", "value 2", "first ends", "second"],
+                CollectionOrdering.Matching
+            );
+    }
+
+    [Test]
     public async Task OnNext_FromAnObserver_ReachesEveryObserverInOrder()
     {
         using var sut = new StateStream<int>(0);

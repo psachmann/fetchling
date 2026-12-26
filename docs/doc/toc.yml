@@ -30,6 +30,8 @@
       href: guides/cache-inspector.md
     - name: Retry Handling
       href: guides/retries.md
+    - name: Threading and Deadlocks
+      href: guides/threading.md
     - name: Observability
       href: guides/observability.md
     - name: Server-Side Rendering

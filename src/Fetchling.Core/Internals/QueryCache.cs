@@ -2,32 +2,52 @@ using System.Diagnostics.CodeAnalysis;
 
 namespace Fetchling.Core.Internals;
 
-internal sealed class QueryCache(IScheduler scheduler, QueryInstrumentation instrumentation) : IDisposable
+internal sealed class QueryCache : IDisposable
 {
     private readonly ConcurrentDictionary<QueryKey, ICacheEntry> _entries = new();
     private readonly ConcurrentDictionary<QueryKey, IDisposable> _pendingRemovals = new();
     private readonly ConcurrentDictionary<QueryKey, IDisposable> _stateSubscriptions = new();
     private readonly ConcurrentDictionary<QueryKey, IDisposable> _unsubscribedSubscriptions = new();
     private readonly ConcurrentDictionary<QueryKey, IDisposable> _subscribedSubscriptions = new();
-    private readonly BehaviorSubject<IReadOnlyList<IQueryCacheEntry>> _entriesSubject = new([]);
-    private readonly IScheduler _scheduler = scheduler;
-    private readonly QueryInstrumentation _instrumentation = instrumentation;
+    private readonly IScheduler _scheduler;
+    private readonly QueryInstrumentation _instrumentation;
     private readonly Lock _evictionLock = new();
+
+    // Shares the lock, so what is published while it is held reaches the inspector's subscribers after its release.
+    private readonly StateStream<IReadOnlyList<IQueryCacheEntry>> _entriesStream;
     private bool _disposed;
 
-    public IObservable<IReadOnlyList<IQueryCacheEntry>> Entries => _entriesSubject.AsObservable();
+    public QueryCache(IScheduler scheduler, QueryInstrumentation instrumentation)
+    {
+        _scheduler = scheduler;
+        _instrumentation = instrumentation;
+        _entriesStream = new([], _evictionLock);
+    }
+
+    public IObservable<IReadOnlyList<IQueryCacheEntry>> Entries => _entriesStream.AsObservable();
 
     public bool IsDisposed => _disposed;
 
-    private IReadOnlyList<IQueryCacheEntry> Snapshot() => [.. _entries.Values];
+    private void PublishEntries()
+    {
+        using (_entriesStream.Enter())
+        {
+            // An entry may still be delivering its last state on another thread while the cache is disposed.
+            if (!_disposed)
+            {
+                _entriesStream.Publish([.. _entries.Values]);
+            }
+        }
+    }
 
     public TEntry GetOrCreate<TEntry>(QueryKey key, TEntry entry)
         where TEntry : class, ICacheEntry
     {
         TEntry result;
         var changed = false;
+        bool added;
 
-        lock (_evictionLock)
+        using (_entriesStream.Enter())
         {
             // Cancelling and looking up/adding the entry must happen atomically under the same lock
             // acquisition — otherwise a concurrent Remove(key) could schedule an eviction in the gap
@@ -50,17 +70,14 @@ internal sealed class QueryCache(IScheduler scheduler, QueryInstrumentation inst
 
             result = typed;
 
-            if (ReferenceEquals(result, entry))
+            added = ReferenceEquals(result, entry);
+
+            if (added)
             {
-                _instrumentation.RecordCacheMiss(key, result.Name);
-                _stateSubscriptions[key] = entry.StateChanged.Subscribe(_ => _entriesSubject.OnNext(Snapshot()));
+                _stateSubscriptions[key] = entry.StateChanged.Subscribe(_ => PublishEntries());
                 _unsubscribedSubscriptions[key] = entry.Unsubscribed.Subscribe(_ => Remove(key));
                 _subscribedSubscriptions[key] = entry.Subscribed.Subscribe(_ => CancelPendingRemoval(key));
                 changed = true;
-            }
-            else
-            {
-                _instrumentation.RecordCacheHit(key, result.Name);
             }
 
             // Eviction is otherwise only scheduled when an entry's last subscriber leaves, so an entry
@@ -72,9 +89,19 @@ internal sealed class QueryCache(IScheduler scheduler, QueryInstrumentation inst
             }
         }
 
+        // Loggers and metric listeners are user code too, so they are called outside the lock.
+        if (added)
+        {
+            _instrumentation.RecordCacheMiss(key, result.Name);
+        }
+        else
+        {
+            _instrumentation.RecordCacheHit(key, result.Name);
+        }
+
         if (changed)
         {
-            _entriesSubject.OnNext(Snapshot());
+            PublishEntries();
         }
 
         return result;
@@ -100,7 +127,7 @@ internal sealed class QueryCache(IScheduler scheduler, QueryInstrumentation inst
 
         if (cancelled)
         {
-            _entriesSubject.OnNext(Snapshot());
+            PublishEntries();
         }
     }
 
@@ -131,7 +158,6 @@ internal sealed class QueryCache(IScheduler scheduler, QueryInstrumentation inst
                             )
                             {
                                 toDispose = removed;
-                                _instrumentation.RecordCacheEviction(key, removed.Name);
                                 if (_stateSubscriptions.TryRemove(key, out var stateSub))
                                 {
                                     stateSub.Dispose();
@@ -147,8 +173,13 @@ internal sealed class QueryCache(IScheduler scheduler, QueryInstrumentation inst
                             }
                         }
 
-                        toDispose?.Dispose();
-                        _entriesSubject.OnNext(Snapshot());
+                        if (toDispose is not null)
+                        {
+                            _instrumentation.RecordCacheEviction(key, toDispose.Name);
+                            toDispose.Dispose();
+                        }
+
+                        PublishEntries();
                     });
             }
             catch (ArgumentOutOfRangeException)
@@ -250,9 +281,6 @@ internal sealed class QueryCache(IScheduler scheduler, QueryInstrumentation inst
         }
 
         _entries.Clear();
-
-        // Completed but not disposed: an entry may still be delivering its last state on another thread, and
-        // OnNext after completion is ignored where after disposal it would throw.
-        _entriesSubject.OnCompleted();
+        _entriesStream.Dispose();
     }
 }

@@ -25,6 +25,7 @@ public sealed record InfiniteQueryOptions<TArgs, TData, TPageParam>
     /// <summary>
     /// Derives the page parameter for the next page from the boundary info of the last loaded page.
     /// Return <see cref="PageParam{TPageParam}.None"/> to signal there are no more pages.
+    /// May be called more than once per fetch, so it should have no side effects, and must not wait for another thread.
     /// </summary>
     public required Func<InfinitePageInfo<TData, TPageParam>, PageParam<TPageParam>> GetNextPageParam { get; init; }
 
@@ -33,6 +34,7 @@ public sealed record InfiniteQueryOptions<TArgs, TData, TPageParam>
     /// first loaded page. When <c>null</c>,
     /// <see cref="IInfiniteQuery{TArgs,TData,TPageParam}.FetchPreviousPage"/> is always a no-op.
     /// Return <see cref="PageParam{TPageParam}.None"/> to signal there are no earlier pages.
+    /// May be called more than once per fetch, so it should have no side effects, and must not wait for another thread.
     /// </summary>
     public Func<InfinitePageInfo<TData, TPageParam>, PageParam<TPageParam>>? GetPreviousPageParam { get; init; }
 

@@ -105,7 +105,8 @@ public interface IQueryClient : IDisposable
     /// <param name="key">The key of the query to update.</param>
     /// <param name="updater">
     /// Returns the new data for the current data. Must not mutate its input: the current data is an immutable
-    /// snapshot that earlier states still hold.
+    /// snapshot that earlier states still hold. Called again with the newer data if the entry changes while it
+    /// runs, so it should have no side effects, and it must not wait for another thread.
     /// </param>
     /// <returns>
     /// <c>true</c> when the data was written; <c>false</c> when the key isn't cached, the entry has no data,

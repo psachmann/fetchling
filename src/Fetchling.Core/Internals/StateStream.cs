@@ -27,6 +27,10 @@ internal sealed class StateStream<T>(T initial, Lock gate) : IObservable<T>, IDi
     private volatile Subscription[] _observers = [];
     private volatile bool _disposed;
 
+    // Work to start once the gate is released, run by one thread at a time. Guarded by the gate.
+    private readonly Queue<(Action Action, ExecutionContext? Context)> _deferred = new();
+    private bool _isRunningDeferred;
+
     /// <summary>A stream that shares its gate with nothing else.</summary>
     public StateStream(T initial)
         : this(initial, new Lock()) { }
@@ -63,6 +67,17 @@ internal sealed class StateStream<T>(T initial, Lock gate) : IObservable<T>, IDi
         {
             observer.Pending.Enqueue(value);
         }
+    }
+
+    /// <summary>
+    /// Queues <paramref name="action"/> to run once the gate is released and the values published so far have been
+    /// delivered. Actions run one at a time in the order queued, in their caller's <see cref="ExecutionContext"/>;
+    /// one queued while another runs is left to the thread running that one. Called inside an <see cref="Enter"/> scope.
+    /// </summary>
+    public void Defer(Action action)
+    {
+        Debug.Assert(gate.IsHeldByCurrentThread);
+        _deferred.Enqueue((action, ExecutionContext.Capture()));
     }
 
     /// <summary>Publishes a value that needs no other state changed with it.</summary>
@@ -124,7 +139,46 @@ internal sealed class StateStream<T>(T initial, Lock gate) : IObservable<T>, IDi
             observer.Deliver(ref error);
         }
 
+        RunDeferred(ref error);
         error?.Throw();
+    }
+
+    private void RunDeferred(ref ExceptionDispatchInfo? error)
+    {
+        for (var isFirst = true; TryTakeDeferred(isFirst, out var next); isFirst = false)
+        {
+            try
+            {
+                if (next.Context is { } context)
+                {
+                    ExecutionContext.Run(context, static action => ((Action)action!)(), next.Action);
+                }
+                else
+                {
+                    next.Action();
+                }
+            }
+            catch (Exception ex)
+            {
+                error ??= ExceptionDispatchInfo.Capture(ex);
+            }
+        }
+    }
+
+    private bool TryTakeDeferred(bool isFirst, out (Action Action, ExecutionContext? Context) next)
+    {
+        lock (gate)
+        {
+            next = default;
+
+            if (isFirst && _isRunningDeferred)
+            {
+                return false;
+            }
+
+            _isRunningDeferred = _deferred.TryDequeue(out next);
+            return _isRunningDeferred;
+        }
     }
 
     private void Remove(Subscription subscription)
