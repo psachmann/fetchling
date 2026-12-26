@@ -11,8 +11,8 @@ public class TransitionTests
     [After(Test)]
     public void Teardown()
     {
-        _stateMock.OnCompleted();
-        _stateMock.Dispose();
+        _stateMock?.OnCompleted();
+        _stateMock?.Dispose();
         _context.Dispose();
     }
 
@@ -212,5 +212,61 @@ public class TransitionTests
         );
 
         await Assert.That(subscribeCount).IsEqualTo(countAfterFirstRender);
+    }
+
+    private static (IQueryClient Client, IQuery<int, string[]> List) CreateList()
+    {
+        var client = QueryClientFactory.Create(new QueryClientOptions());
+        var list = client.CreateQuery(
+            new QueryOptions<int, string[]>
+            {
+                KeyFactory = id => QueryKey.From("list", id),
+                Fetcher = (_, ct) =>
+                    Task.Delay(Timeout.Infinite, ct).ContinueWith<string[]>(_ => [], TaskScheduler.Default),
+            }
+        );
+        list.SetArgs(0);
+
+        return (client, list);
+    }
+
+    [Test]
+    public void WhenMappedResultIsMissing_RendersEmptyFragment()
+    {
+        var (client, list) = CreateList();
+        using var _ = client;
+        using var query = list.Map(items => items.FirstOrDefault(item => item == "b"));
+        list.SetData(["a", "b"]);
+
+        var cut = _context.Render<Transition<int, string>>(p =>
+            p.Add(c => c.Query, query)
+                .Add(c => c.Content, data => $"<span>{data}</span>")
+                .Add(c => c.Empty, "<div>not found</div>")
+                .Add(c => c.Loading, "<div>loading</div>")
+        );
+        cut.MarkupMatches("<span>b</span>");
+
+        list.SetData(["a"]);
+        cut.WaitForAssertion(() => cut.MarkupMatches("<div>not found</div>"));
+
+        list.Refetch();
+        cut.WaitForAssertion(() => cut.MarkupMatches("<div>not found</div>"));
+    }
+
+    [Test]
+    public void WhenMappedResultIsMissing_WithoutEmptyFragment_RendersNothing()
+    {
+        var (client, list) = CreateList();
+        using var _ = client;
+        using var query = list.Map(items => items.FirstOrDefault(item => item == "b"));
+        list.SetData(["a"]);
+
+        var cut = _context.Render<Transition<int, string>>(p =>
+            p.Add(c => c.Query, query)
+                .Add(c => c.Content, data => $"<span>{data}</span>")
+                .Add(c => c.Loading, "<div>loading</div>")
+        );
+
+        cut.MarkupMatches("");
     }
 }

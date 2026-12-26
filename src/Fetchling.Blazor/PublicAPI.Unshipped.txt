@@ -1,1 +1,5 @@
 #nullable enable
+Fetchling.Blazor.Suspense<TArgs, TData>.Empty.get -> Microsoft.AspNetCore.Components.RenderFragment?
+Fetchling.Blazor.Suspense<TArgs, TData>.Empty.set -> void
+Fetchling.Blazor.Transition<TArgs, TData>.Empty.get -> Microsoft.AspNetCore.Components.RenderFragment?
+Fetchling.Blazor.Transition<TArgs, TData>.Empty.set -> void

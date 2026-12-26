@@ -36,6 +36,11 @@ All time uses the injected `IScheduler` (`QueryClientFactory.Create` defaults to
 - While a stream is in flight, `Invalidate` only marks stale and is *not* followed by a refetch (`Refetch` still restarts). A streamed query ignores the global `RefetchInterval`.
 - Each retry attempt restarts the fold from `InitialValue`; failure/cancel carries the shown partial data as `LastData`.
 
+**`MappedQuery`** (`QueryExtensions.Map`) is a stateless view over an `IQuery`, not a cache entry.
+- `QueryState.Map` turns a selector exception into a `Failure` state, so it can't fault the state stream.
+- Mapped states are cached per source state, because `UiStateBinding` dedups by reference.
+- `QueryState.IsEmpty` is only ever set by `Map`; a regular query's `null` data keeps meaning "no data yet".
+
 **`InfiniteQuery`**
 - `FetchNextPage` / `FetchPreviousPage` resolve their page param *before* claiming the run, so a no-op never cancels the run in flight and a throwing delegate surfaces to the caller, not the pipeline.
 - A run builds its result from its snapshot and commits `_pages` only in `Settle`, while it still owns the entry. `RefetchAll` runs under a single fetch span.

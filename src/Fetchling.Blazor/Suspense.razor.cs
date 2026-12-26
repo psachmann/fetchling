@@ -32,6 +32,14 @@ public partial class Suspense<TArgs, TData> : IDisposable
     public RenderFragment<TData> Content { get; set; } = default!;
 
     /// <summary>
+    /// Rendered when the query succeeds without a result, see <see cref="QueryState{TData}.IsEmpty"/>. Only applies to
+    /// queries created with <see cref="QueryExtensions.Map{TArgs,TData,TResult}"/>.
+    /// Defaults to nothing if not provided.
+    /// </summary>
+    [Parameter]
+    public RenderFragment? Empty { get; set; }
+
+    /// <summary>
     /// Rendered while the query is <c>Idle</c> or <c>Fetching</c>, including during background re-fetches.
     /// Defaults to nothing if not provided.
     /// </summary>

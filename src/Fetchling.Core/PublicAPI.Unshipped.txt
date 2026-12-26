@@ -1,4 +1,7 @@
 #nullable enable
 Fetchling.Core.ExceptionTraceExtensions
+Fetchling.Core.QueryExtensions
+Fetchling.Core.QueryState<TData>.IsEmpty.get -> bool
 static Fetchling.Core.ExceptionTraceExtensions.GetTraceId(this System.Exception! exception) -> string?
 static Fetchling.Core.ExceptionTraceExtensions.TryGetTraceId(this System.Exception! exception, out string? traceId) -> bool
+static Fetchling.Core.QueryExtensions.Map<TArgs, TData, TResult>(this Fetchling.Core.IQuery<TArgs, TData!>! query, System.Func<TData!, TResult?>! selector) -> Fetchling.Core.IQuery<TArgs, TResult!>!
