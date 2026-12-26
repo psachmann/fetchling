@@ -11,8 +11,8 @@ public class QueryViewModelStateTests
     [After(Test)]
     public void Teardown()
     {
-        _stateSubject.OnCompleted();
-        _stateSubject.Dispose();
+        _stateSubject?.OnCompleted();
+        _stateSubject?.Dispose();
     }
 
     private QueryViewModel<int, string> CreateSut(QueryState<string> initialState)
@@ -207,5 +207,44 @@ public class QueryViewModelStateTests
         _uiContext.DrainAll();
 
         await Assert.That(raiseCount).IsEqualTo(1);
+    }
+
+    [Test]
+    public async Task MappedQuery_WhenItemIsRemoved_IsEmptyAndHidesThePreviousItem()
+    {
+        using var client = QueryClientFactory.Create(new QueryClientOptions());
+        using var list = client.CreateQuery(
+            new QueryOptions<int, string[]>
+            {
+                KeyFactory = id => QueryKey.From("list", id),
+                Fetcher = (_, _) => new TaskCompletionSource<string[]>().Task,
+            }
+        );
+        list.SetArgs(0);
+        list.SetData(["a", "b"]);
+        using var item = list.Map(items => items.FirstOrDefault(name => name == "b"));
+        using var sut = new QueryViewModel<int, string>(item, new SynchronizationContextUiDispatcher(_uiContext));
+        _uiContext.DrainAll();
+        var raised = CollectPropertyChanges(sut);
+
+        await Assert.That(sut.DisplayData).IsEqualTo("b");
+        await Assert.That(sut.IsEmpty).IsFalse();
+
+        list.SetData(["a"]);
+        _uiContext.DrainAll();
+
+        await Assert.That(sut.IsEmpty).IsTrue();
+        await Assert.That(sut.DisplayData).IsNull();
+        await Assert.That(raised).Contains(nameof(sut.IsEmpty));
+        await Assert.That(raised).Contains(nameof(sut.DisplayData));
+
+        raised.Clear();
+        list.Refetch();
+        _uiContext.DrainAll();
+
+        await Assert.That(sut.IsFetching).IsTrue();
+        await Assert.That(sut.IsEmpty).IsTrue();
+        await Assert.That(sut.IsLoading).IsFalse();
+        await Assert.That(raised).DoesNotContain(nameof(sut.IsLoading));
     }
 }

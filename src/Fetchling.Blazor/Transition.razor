@@ -1,7 +1,11 @@
 @typeparam TArgs
 @typeparam TData where TData : class
 
-@if (_displayData is { } data)
+@if (_state.IsEmpty)
+{
+    @Empty
+}
+else if (_displayData is { } data)
 {
     @Content(data)
 }

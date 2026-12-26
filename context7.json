@@ -7,6 +7,7 @@
   "rules": [
     "Set QueryExecutionMode.Ssr in AddFetchling for Blazor Server / SSR so IQueryClient is scoped per circuit; the default Csr registers it as a singleton.",
     "Query TData must be a reference type; wrap value types in a record or class.",
+    "To derive a query, such as one item from a list, use query.Map(selector); a null result is a success with IsEmpty set, rendered by the Empty template of Suspense and Transition. Create the view once per ID, not inline in markup.",
     "Dispose queries and view models when their owner is torn down: a live subscription pins the cache entry indefinitely.",
     "In MVVM, use ObserveOnUi() for the Success/Failure/Settled event streams; the bindable view model properties coalesce latest-wins and would drop events.",
     "Call MutationViewModel.ToCommand once per command, typically in a constructor, never per list row.",

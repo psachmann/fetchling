@@ -5,6 +5,10 @@
 {
     @Content(data)
 }
+else if (_state.IsSuccess && !_state.IsStreaming && _state.IsEmpty)
+{
+    @Empty
+}
 else if (_state.IsFailure && _state.Error is { } error)
 {
     @Failure?.Invoke(error)

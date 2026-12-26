@@ -34,6 +34,15 @@ public partial class Transition<TArgs, TData> : IDisposable
     public RenderFragment<TData> Content { get; set; } = default!;
 
     /// <summary>
+    /// Rendered when the latest result is empty, see <see cref="QueryState{TData}.IsEmpty"/>, including during
+    /// background re-fetches. Only applies to queries created with
+    /// <see cref="QueryExtensions.Map{TArgs,TData,TResult}"/>.
+    /// Defaults to nothing if not provided.
+    /// </summary>
+    [Parameter]
+    public RenderFragment? Empty { get; set; }
+
+    /// <summary>
     /// Rendered only when no data is available at all (initial load before the first successful fetch).
     /// During background refetches, <see cref="Content"/> continues to show the previous data instead.
     /// Defaults to nothing if not provided.

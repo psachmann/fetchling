@@ -107,8 +107,9 @@ public class QueryViewModel<TArgs, TData> : BindableBase, IDisposable
     /// <summary>
     /// <see cref="Data"/>, falling back to <see cref="LastData"/> while a re-fetch is in progress —
     /// the stale-while-revalidate binding target, mirroring the Blazor <c>&lt;Transition&gt;</c> component.
+    /// <c>null</c> while <see cref="IsEmpty"/> is set.
     /// </summary>
-    public TData? DisplayData => _stateBinding.Current.CurrentData ?? _stateBinding.Current.LastData;
+    public TData? DisplayData => ComputeDisplayData(_stateBinding.Current);
 
     /// <summary>The exception from the most recent failed fetch. <c>null</c> when not in a failure state.</summary>
     public Exception? Error => _stateBinding.Current.Error;
@@ -137,6 +138,13 @@ public class QueryViewModel<TArgs, TData> : BindableBase, IDisposable
 
     /// <summary><c>true</c> when <see cref="Data"/> is not <c>null</c>.</summary>
     public bool HasData => _stateBinding.Current.HasData;
+
+    /// <summary>
+    /// <c>true</c> when the latest known result is empty, including during a re-fetch. Bind a "not found" message to
+    /// this. Always <c>false</c> unless the query was created with
+    /// <see cref="QueryExtensions.Map{TArgs, TData, TResult}"/>.
+    /// </summary>
+    public bool IsEmpty => _stateBinding.Current.IsEmpty;
 
     /// <summary><c>true</c> when <see cref="Error"/> is not <c>null</c>.</summary>
     public bool HasError => _stateBinding.Current.HasError;
@@ -221,7 +229,10 @@ public class QueryViewModel<TArgs, TData> : BindableBase, IDisposable
     }
 
     private static bool ComputeIsLoading(QueryState<TData> state) =>
-        state.IsFetching && !state.HasData && state.LastData is null;
+        state.IsFetching && !state.HasData && state.LastData is null && !state.IsEmpty;
+
+    private static TData? ComputeDisplayData(QueryState<TData> state) =>
+        state.IsEmpty ? null : state.CurrentData ?? state.LastData;
 
     // Fetching, or a stream that has started showing data but is still receiving chunks.
     private static bool IsInFlight(QueryState<TData> state) => state.IsFetching || state.IsStreaming;
@@ -262,12 +273,17 @@ public class QueryViewModel<TArgs, TData> : BindableBase, IDisposable
             RaisePropertyChanged(nameof(HasData));
         }
 
+        if (previous.IsEmpty != next.IsEmpty)
+        {
+            RaisePropertyChanged(nameof(IsEmpty));
+        }
+
         if (!ReferenceEquals(previous.LastData, next.LastData))
         {
             RaisePropertyChanged(nameof(LastData));
         }
 
-        if (!ReferenceEquals(previous.CurrentData ?? previous.LastData, next.CurrentData ?? next.LastData))
+        if (!ReferenceEquals(ComputeDisplayData(previous), ComputeDisplayData(next)))
         {
             RaisePropertyChanged(nameof(DisplayData));
         }

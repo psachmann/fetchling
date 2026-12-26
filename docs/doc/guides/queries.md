@@ -170,6 +170,47 @@ query.State.Subscribe(state =>
 
 The [Blazor `<Transition>` component](blazor.md) applies this pattern automatically.
 
+## Deriving a Query
+
+Sometimes an endpoint returns a list, but one part of the UI needs a single item from it. `Map` returns a view of a query whose data is the result of a selector:
+
+```csharp
+IQuery<Unit, TodoItem> item = todosQuery.Map(todos => todos.FirstOrDefault(t => t.Id == id));
+```
+
+The view is an `IQuery` itself, so it works with `<Suspense>`, `<Transition>`, and `QueryViewModel`. It shares the cache entry and fetches of the original query, and carries its loading and failure states.
+
+**When the selector returns `null`**, the state is a success with `IsEmpty` set. `IsEmpty` stays `true` during a background refetch, so a "not found" message doesn't flicker. The Blazor components render their `Empty` template for it. `Success` skips empty results; use `State` or `Settled` to observe them.
+
+**When the selector throws**, the view's state is a failure with that exception. The original query is unaffected.
+
+Keep in mind:
+
+- **Control members act on the original query.** `SetArgs`, `SetEnabled`, `Refetch`, `Invalidate`, `Cancel`, and `Detach` affect everyone using it.
+- **`SetData` throws `NotSupportedException`.** An item can't be turned back into a list, so write to the original query instead.
+- **Disposing the view ends only its own streams.** The original query stays alive and is still yours to dispose.
+- **Create a new view when the ID changes**, not on every render. In Blazor, do it in `OnParametersSet` rather than inline in the markup, which would resubscribe each time the parent renders:
+
+```csharp
+protected override void OnParametersSet()
+{
+    if (_item is not null && _itemId == Id)
+    {
+        return;
+    }
+
+    var id = Id;
+    _itemId = id;
+    _item = Queries.TodosQuery.Map(todos => todos.FirstOrDefault(t => t.Id == id));
+}
+```
+
+If you only need the values and not the loading or failure state, `Select` returns a plain `IObservable<TResult>`:
+
+```csharp
+todosQuery.Select(todos => todos.Count).Subscribe(count => UpdateBadge(count));
+```
+
 ## Controlling Queries
 
 ### Refetch

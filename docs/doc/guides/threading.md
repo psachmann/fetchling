@@ -10,6 +10,7 @@ You can use a query, a mutation, or the client from any thread. Fetchling never 
 | `Fetcher`, up to its first `await` | Normally the thread that started the fetch. If another thread is just starting a fetch of the same query, that thread also starts yours, with your `AsyncLocal` values. |
 | `GetNextPageParam`, `GetPreviousPageParam` | The thread calling `FetchNextPage` or `FetchPreviousPage`, and the thread on which a page fetch completes. |
 | The updater passed to `IQueryClient.SetData` | The calling thread. |
+| The selector passed to `Map` | The thread delivering a state, or the thread reading `CurrentState`. It can run more than once for the same data, so return a value and do nothing else. |
 
 Each subscriber gets every state in order and one at a time. While it is busy, new states wait, so `CurrentState` can already be ahead of the state it is handling. If a subscriber changes the query from inside its callback, it receives the new state after that callback returns.
 

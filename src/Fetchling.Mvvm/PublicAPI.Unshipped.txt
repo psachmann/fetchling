@@ -1,1 +1,2 @@
 #nullable enable
+Fetchling.Mvvm.QueryViewModel<TArgs, TData>.IsEmpty.get -> bool

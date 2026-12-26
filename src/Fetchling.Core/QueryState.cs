@@ -32,6 +32,14 @@ public sealed record QueryState<TData>
     /// </summary>
     public bool IsStreaming { get; private set; }
 
+    /// <summary>
+    /// <c>true</c> when the latest known result of a query created with
+    /// <see cref="QueryExtensions.Map{TArgs, TData, TResult}"/> is <c>null</c>, for example because an item is not in
+    /// the list. Stays <c>true</c> during a re-fetch and after a failure, like <see cref="LastData"/>.
+    /// Always <c>false</c> for other queries.
+    /// </summary>
+    public bool IsEmpty { get; private set; }
+
     /// <summary><c>true</c> when <see cref="Status"/> is <see cref="QueryStatus.Idle"/>.</summary>
     public bool IsIdle => Status == QueryStatus.Idle;
 
@@ -96,4 +104,61 @@ public sealed record QueryState<TData>
             LastData = lastData,
             Error = error,
         };
+
+    /// <summary>
+    /// Projects this state through <paramref name="selector"/>. Never throws: an exception from the selector becomes
+    /// a <see cref="QueryStatus.Failure"/> state, so it can't fault the stream the state is published on.
+    /// </summary>
+    internal QueryState<TResult> Map<TResult>(Func<TData, TResult?> selector)
+        where TResult : class
+    {
+        TResult? lastData = null;
+        var isLastEmpty = false;
+
+        if (LastData is { } last)
+        {
+            try
+            {
+                lastData = selector(last);
+                isLastEmpty = lastData is null;
+            }
+            catch
+            {
+                // Only a fallback value: without it the state simply has no previous data.
+            }
+        }
+
+        TResult? currentData = null;
+
+        if (CurrentData is { } current)
+        {
+            try
+            {
+                currentData = selector(current);
+            }
+            catch (Exception error)
+            {
+                return new()
+                {
+                    Status = QueryStatus.Failure,
+                    LastData = lastData,
+                    Error = error,
+                    IsEmpty = isLastEmpty,
+                };
+            }
+        }
+
+        var isSettledSuccess = IsSuccess && !IsStreaming;
+
+        return new()
+        {
+            Status = Status,
+            CurrentData = currentData,
+            LastData = lastData,
+            Error = Error,
+            IsStreaming = IsStreaming,
+            // Until a fetch settles, the previous result is the latest one known.
+            IsEmpty = currentData is null && (IsEmpty || isSettledSuccess || isLastEmpty),
+        };
+    }
 }

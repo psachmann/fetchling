@@ -191,6 +191,46 @@ query.Failure.Subscribe(e => ShowError(e));
 query.Settled.Subscribe(_ => HideGlobalSpinner());
 ```
 
+## Deriving Data from Pages
+
+[`Map`](queries.md#deriving-a-query) is only available for regular queries. For infinite queries, use one of these patterns instead.
+
+### Flattening or Filtering
+
+`Content` receives the whole state, so derive what you need from `Pages` right there. Loading and failure are still handled by the component:
+
+```razor
+<InfiniteTransition Query="_postsQuery">
+    <Content Context="state">
+        @foreach (var post in state.Pages.SelectMany(p => p).Where(p => p.IsPinned))
+        {
+            <PostCard Post="post" />
+        }
+    </Content>
+</InfiniteTransition>
+```
+
+This only covers the pages loaded so far. To filter the whole data set, make the filter part of the args and let the server apply it.
+
+### Showing a Single Item
+
+Don't search the loaded pages for an item and treat a miss as "not found": it may be on a page that hasn't been fetched yet. Use a separate detail query, and pass the item as `InitialData` if a loaded page happens to contain it:
+
+```csharp
+var postQuery = queryClient.CreateQuery(new QueryOptions<Guid, PostDto>
+{
+    KeyFactory  = id => ["post", id],
+    Fetcher     = (id, ct) => api.GetPostAsync(id, ct),
+    InitialData = postsQuery.CurrentState.Pages.SelectMany(p => p).FirstOrDefault(p => p.Id == postId),
+});
+
+postQuery.SetArgs(postId);
+```
+
+With `<Transition>`, a post that is already loaded appears immediately while the detail query refreshes it in the background. Otherwise, the query loads as usual.
+
+`InitialData` applies to every key the query creates, so create one detail query per item, for example in the detail component, and don't reuse it for another ID.
+
 ## Blazor Components
 
 `<InfiniteTransition>` and `<InfiniteSuspense>` in `Fetchling.Blazor` handle subscriptions and re-rendering automatically. Both receive the full `InfiniteQueryState` as the `Content` context so the template can access pages, page counts, and loading flags in one place.
