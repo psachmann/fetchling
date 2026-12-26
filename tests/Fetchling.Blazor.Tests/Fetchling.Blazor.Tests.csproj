@@ -2,6 +2,8 @@
   <ItemGroup>
     <PackageReference Include="bunit" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <!-- TODO: not used directly; remove together with its pin in Directory.Packages.props once bunit depends on >= 10.0.16. -->
+    <PackageReference Include="Microsoft.Extensions.Validation" Condition="'$(TargetFramework)' == 'net10.0'" />
     <PackageReference Include="TUnit" />
     <PackageReference Include="TUnit.Mocks" />
   </ItemGroup>
