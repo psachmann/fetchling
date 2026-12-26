@@ -1,1 +1,4 @@
 #nullable enable
+Fetchling.Core.ExceptionTraceExtensions
+static Fetchling.Core.ExceptionTraceExtensions.GetTraceId(this System.Exception! exception) -> string?
+static Fetchling.Core.ExceptionTraceExtensions.TryGetTraceId(this System.Exception! exception, out string? traceId) -> bool

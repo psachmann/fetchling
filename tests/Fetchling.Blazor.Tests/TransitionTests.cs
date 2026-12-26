@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace Fetchling.Blazor.Tests;
 
 public class TransitionTests
@@ -92,6 +94,31 @@ public class TransitionTests
         );
 
         cut.MarkupMatches("<div>boom</div>");
+    }
+
+    [Test]
+    public async Task WhenFailure_ErrorTemplateCanRenderTraceId()
+    {
+        using var activity = new Activity("page").Start();
+        using var client = QueryClientFactory.Create(new QueryClientOptions());
+        using var query = client.CreateQuery(
+            new QueryOptions<int, string>
+            {
+                KeyFactory = id => QueryKey.From("trace-id", id),
+                Fetcher = (_, _) => Task.FromException<string>(new InvalidOperationException("boom")),
+            }
+        );
+        // Teardown expects the mock state to exist.
+        CreateQuery(QueryState<string>.CreateIdle());
+
+        var cut = _context.Render<Transition<int, string>>(p =>
+            p.Add(c => c.Query, query)
+                .Add(c => c.Content, data => $"<span>{data}</span>")
+                .Add(c => c.Failure, ex => $"<code>{ex.GetTraceId()}</code>")
+        );
+        query.SetArgs(1);
+
+        await cut.WaitForAssertionAsync(() => cut.MarkupMatches($"<code>{activity.TraceId.ToHexString()}</code>"));
     }
 
     [Test]

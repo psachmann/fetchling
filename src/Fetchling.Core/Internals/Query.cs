@@ -763,6 +763,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
         }
         catch (Exception error)
         {
+            error.SetTraceId(activity);
             Settle(QueryState<TData>.CreateFailure(error, shownChunk ?? lastData), refetchIfStale: stream is null);
 
             stopwatch.Stop();

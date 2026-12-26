@@ -553,6 +553,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
         catch (Exception error)
         {
             stopwatch.Stop();
+            error.SetTraceId(activity);
 
             var attempts = counter.Retries + 1;
             activity?.SetTag(QueryTelemetryTags.TagAttempts, attempts);

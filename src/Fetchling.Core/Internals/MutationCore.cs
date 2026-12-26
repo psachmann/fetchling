@@ -180,6 +180,7 @@ internal abstract class MutationCore<TArgs, TData, TProgress, TState> : IDisposa
         {
             stopwatch.Stop();
             error = ex;
+            error.SetTraceId(activity);
 
             activity?.SetTag(QueryTelemetryTags.TagAttempts, attempts);
             activity?.SetTag(QueryTelemetryTags.TagErrorType, ex.GetType().Name);
