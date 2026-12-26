@@ -10,12 +10,32 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
         FetchPrevious,
     }
 
-    // PageParam is the page to fetch for a next/previous command, resolved when the command was issued.
-    private readonly record struct FetchCommand(
-        FetchDirection Direction,
-        FetchTrigger Trigger,
-        TPageParam PageParam = default!
-    );
+    // How often a page fetch resolves its param outside the lock before doing so under the lock.
+    private const int MaxOptimisticResolves = 10;
+
+    /// <summary>
+    /// One run, from the moment it is claimed (see <see cref="StartFetch"/>), with the pages it builds on.
+    /// </summary>
+    private sealed class Fetch
+    {
+        public required FetchDirection Direction { get; init; }
+
+        public required FetchTrigger Trigger { get; init; }
+
+        /// <summary>The page to fetch for a next/previous run, resolved when the run was requested.</summary>
+        public required TPageParam PageParam { get; init; }
+
+        /// <summary>Cancelled by <see cref="Cancel"/>.</summary>
+        public required CancellationToken EntryToken { get; init; }
+
+        public required List<TData> Pages { get; init; }
+
+        public required List<TPageParam> PageParams { get; init; }
+
+        public required bool HasNext { get; init; }
+
+        public required bool HasPrevious { get; init; }
+    }
 
     private static readonly IObservable<bool> AlwaysEnabled = Observable.Return(true);
 
@@ -38,14 +58,17 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
     private readonly QueryInstrumentation _instrumentation;
     private readonly string _name;
     private CancellationTokenSource _cancellationTokenSource = new();
-    private readonly BehaviorSubject<InfiniteQueryState<TData, TPageParam>> _state;
-    private readonly Subject<FetchCommand> _command = new();
+    private readonly StateStream<InfiniteQueryState<TData, TPageParam>> _state;
+    private readonly Subject<Fetch> _fetches = new();
     private readonly Subject<Unit> _unsubscribed = new();
     private readonly Subject<Unit> _subscribed = new();
     private readonly CompositeDisposable _subscriptions = [];
     private readonly Lock _syncRoot = new();
     private readonly List<TData> _pages = [];
     private readonly List<TPageParam> _pageParams = [];
+
+    // Counts commits to _pages, so a page param resolved outside the lock can tell whether it still applies.
+    private int _pagesVersion;
     private DateTimeOffset? _lastSuccessAt;
     private int _subscriberCount;
 
@@ -57,7 +80,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
     // commits and publishes only while it is this one, so a superseded run whose fetcher ignores its
     // token can neither overwrite the newer run's state nor append to pages it no longer matches.
     // Guarded by _syncRoot.
-    private object? _activeFetch;
+    private Fetch? _activeFetch;
 
     // Data is known to be out of date and no refetch for it has started yet: either nobody enabled is
     // subscribed (the next one to join fetches), or the invalidation arrived while a run was in flight
@@ -85,19 +108,18 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
             _pages.Add(initialData);
             _pageParams.Add(options.InitialPageParam);
             var (hasNext, hasPrev) = ComputeHasMorePages(_pages, _pageParams);
-            _state = new BehaviorSubject<InfiniteQueryState<TData, TPageParam>>(
-                InfiniteQueryState<TData, TPageParam>.CreateSuccess([.. _pages], [.. _pageParams], hasNext, hasPrev)
+            _state = new(
+                InfiniteQueryState<TData, TPageParam>.CreateSuccess([.. _pages], [.. _pageParams], hasNext, hasPrev),
+                _syncRoot
             );
         }
         else
         {
-            _state = new BehaviorSubject<InfiniteQueryState<TData, TPageParam>>(
-                InfiniteQueryState<TData, TPageParam>.CreateIdle()
-            );
+            _state = new(InfiniteQueryState<TData, TPageParam>.CreateIdle(), _syncRoot);
         }
 
         _subscriptions.Add(
-            _command.Select(cmd => Observable.FromAsync(ct => ExecuteAsync(cmd, ct))).Switch().Subscribe()
+            _fetches.Select(fetch => Observable.FromAsync(ct => ExecuteAsync(fetch, ct))).Switch().Subscribe()
         );
 
         if (options.RefetchInterval is { } interval)
@@ -200,7 +222,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
                 .DistinctUntilChanged()
                 .Subscribe(enabled =>
                 {
-                    lock (_syncRoot)
+                    using (_state.Enter())
                     {
                         if (enabled == countedAsEnabled || _disposed)
                         {
@@ -219,7 +241,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
 
                         if (_enabledSubscriberCount == 1 && _isStale && _activeFetch is null)
                         {
-                            _command.OnNext(new FetchCommand(FetchDirection.RefetchAll, FetchTrigger.Stale));
+                            StartFetch(FetchDirection.RefetchAll, FetchTrigger.Stale);
                         }
                     }
                 });
@@ -250,56 +272,148 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
             };
         });
 
-    // The page to fetch is resolved here, before the command enters Switch(): a call that turns out to
-    // be a no-op (nothing loaded yet, or no further page) must not cancel the run in flight, and a
-    // throwing page-param delegate surfaces to the caller instead of faulting the command pipeline.
-    public void FetchNextPage()
+    public void FetchNextPage() =>
+        FetchPage(FetchDirection.FetchNext, (pages, pageParams) =>
+            _options.GetNextPageParam(
+                new InfinitePageInfo<TData, TPageParam>(pages[^1], pages, pageParams[^1], pageParams)
+            )
+        );
+
+    public void FetchPreviousPage()
     {
+        if (_options.GetPreviousPageParam is { } getPreviousPageParam)
+        {
+            FetchPage(FetchDirection.FetchPrevious, (pages, pageParams) =>
+                getPreviousPageParam(
+                    new InfinitePageInfo<TData, TPageParam>(pages[0], pages, pageParams[0], pageParams)
+                )
+            );
+        }
+    }
+
+    // The page to fetch is resolved here, before the run is claimed: a call that turns out to be a no-op
+    // (nothing loaded yet, or no further page) must not cancel the run in flight, and a throwing page-param
+    // delegate surfaces to the caller instead of faulting the fetch pipeline. The delegate is user code, so it
+    // runs on a snapshot outside the lock, and again if the pages changed meanwhile. The last try holds the
+    // lock throughout, so it always ends.
+    private void FetchPage(FetchDirection direction, Func<List<TData>, List<TPageParam>, PageParam<TPageParam>> resolve)
+    {
+        for (var attempt = 1; attempt < MaxOptimisticResolves; attempt++)
+        {
+            if (TryFetchPage(direction, resolve, force: false))
+            {
+                return;
+            }
+        }
+
+        using (_state.Enter())
+        {
+            TryFetchPage(direction, resolve, force: true);
+        }
+    }
+
+    /// <summary>One try of <see cref="FetchPage"/>. Returns <c>false</c> when the pages changed meanwhile.</summary>
+    private bool TryFetchPage(
+        FetchDirection direction,
+        Func<List<TData>, List<TPageParam>, PageParam<TPageParam>> resolve,
+        bool force
+    )
+    {
+        List<TData> pages;
+        List<TPageParam> pageParams;
+        int version;
+
         lock (_syncRoot)
         {
             if (_disposed || _pages.Count == 0)
             {
-                return;
+                return true;
             }
 
-            var param = _options.GetNextPageParam(
-                new InfinitePageInfo<TData, TPageParam>(_pages[^1], [.. _pages], _pageParams[^1], [.. _pageParams])
-            );
+            pages = [.. _pages];
+            pageParams = [.. _pageParams];
+            version = _pagesVersion;
+        }
 
-            if (param.HasValue)
+        var param = resolve(pages, pageParams);
+
+        using (_state.Enter())
+        {
+            if (!force && version != _pagesVersion)
             {
-                _command.OnNext(new FetchCommand(FetchDirection.FetchNext, FetchTrigger.Manual, param.Value));
+                return false;
             }
+
+            if (!_disposed && param.HasValue)
+            {
+                StartFetch(direction, FetchTrigger.Manual, param.Value);
+            }
+
+            return true;
         }
     }
 
-    public void FetchPreviousPage()
+    /// <summary>
+    /// Claims the entry for a new run and publishes its fetching state. The fetcher is user code, so the run itself
+    /// only starts once the lock is released; whatever happens in between treats it as in flight already. Called
+    /// inside a <c>_state.Enter()</c> scope, on an entry that is not disposed.
+    /// </summary>
+    private void StartFetch(FetchDirection direction, FetchTrigger trigger, TPageParam pageParam = default!)
     {
-        lock (_syncRoot)
+        var fetch = new Fetch
         {
-            if (_disposed || _pages.Count == 0 || _options.GetPreviousPageParam is not { } getPreviousPageParam)
-            {
-                return;
-            }
+            Direction = direction,
+            Trigger = trigger,
+            PageParam = pageParam,
+            EntryToken = _cancellationTokenSource.Token,
+            Pages = [.. _pages],
+            PageParams = [.. _pageParams],
+            HasNext = _state.Value.HasNextPage,
+            HasPrevious = _state.Value.HasPreviousPage,
+        };
 
-            var param = getPreviousPageParam(
-                new InfinitePageInfo<TData, TPageParam>(_pages[0], [.. _pages], _pageParams[0], [.. _pageParams])
-            );
+        _activeFetch = fetch;
 
-            if (param.HasValue)
-            {
-                _command.OnNext(new FetchCommand(FetchDirection.FetchPrevious, FetchTrigger.Manual, param.Value));
-            }
+        // Only a full refetch brings the loaded pages up to date; a page fetch leaves them stale.
+        if (direction == FetchDirection.RefetchAll)
+        {
+            _isStale = false;
         }
+
+        _state.Publish(
+            direction switch
+            {
+                FetchDirection.FetchNext => InfiniteQueryState<TData, TPageParam>.CreateFetchingNext(
+                    fetch.Pages,
+                    fetch.PageParams,
+                    fetch.HasNext,
+                    fetch.HasPrevious
+                ),
+                FetchDirection.FetchPrevious => InfiniteQueryState<TData, TPageParam>.CreateFetchingPrevious(
+                    fetch.Pages,
+                    fetch.PageParams,
+                    fetch.HasNext,
+                    fetch.HasPrevious
+                ),
+                _ => InfiniteQueryState<TData, TPageParam>.CreateFetching(
+                    fetch.Pages,
+                    fetch.PageParams,
+                    fetch.HasNext,
+                    fetch.HasPrevious
+                ),
+            }
+        );
+
+        _state.Defer(() => _fetches.OnNext(fetch));
     }
 
     public void Refetch()
     {
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (!_disposed)
             {
-                _command.OnNext(new FetchCommand(FetchDirection.RefetchAll, FetchTrigger.Manual));
+                StartFetch(FetchDirection.RefetchAll, FetchTrigger.Manual);
             }
         }
     }
@@ -325,7 +439,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
             return;
         }
 
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (_disposed)
             {
@@ -343,7 +457,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
             }
             else if (_enabledSubscriberCount > 0)
             {
-                _command.OnNext(new FetchCommand(FetchDirection.RefetchAll, trigger));
+                StartFetch(FetchDirection.RefetchAll, trigger);
             }
             else
             {
@@ -397,68 +511,46 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
 
         _subscriptions.Dispose();
         cts.Cancel();
-        _command.OnCompleted();
-        _command.Dispose();
+
+        // Not disposed: a run claimed just before may still be handed over, which completion ignores.
+        _fetches.OnCompleted();
         _unsubscribed.OnCompleted();
         _unsubscribed.Dispose();
         _subscribed.OnCompleted();
         _subscribed.Dispose();
         cts.Dispose();
-        _state.OnCompleted();
         _state.Dispose();
     }
 
-    private async Task ExecuteAsync(FetchCommand command, CancellationToken cancellationToken)
+    private async Task ExecuteAsync(Fetch fetch, CancellationToken cancellationToken)
     {
-        if (_disposed)
-        {
-            return;
-        }
-
-        var fetch = new object();
-        CancellationTokenSource linkedSource;
-        List<TData> snapshotPages;
-        List<TPageParam> snapshotParams;
-        bool snapshotHasNext;
-        bool snapshotHasPrev;
-
         lock (_syncRoot)
         {
-            if (_disposed)
+            // Superseded by a newer run, or evicted, between being claimed and starting.
+            if (_disposed || !ReferenceEquals(_activeFetch, fetch))
             {
                 return;
             }
-
-            linkedSource = CancellationTokenSource.CreateLinkedTokenSource(
-                cancellationToken,
-                _cancellationTokenSource.Token
-            );
-            snapshotPages = [.. _pages];
-            snapshotParams = [.. _pageParams];
-            snapshotHasNext = _state.Value.HasNextPage;
-            snapshotHasPrev = _state.Value.HasPreviousPage;
-            _activeFetch = fetch;
-
-            // Only a full refetch brings the loaded pages up to date; a page fetch leaves them stale.
-            if (command.Direction == FetchDirection.RefetchAll)
-            {
-                _isStale = false;
-            }
         }
 
-        using var cts = linkedSource;
+        var snapshotPages = fetch.Pages;
+        var snapshotParams = fetch.PageParams;
+        var snapshotHasNext = fetch.HasNext;
+        var snapshotHasPrev = fetch.HasPrevious;
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, fetch.EntryToken);
         var linkedToken = cts.Token;
 
         var refetchParams =
-            command.Direction != FetchDirection.RefetchAll ? null
+            fetch.Direction != FetchDirection.RefetchAll ? null
             : snapshotParams.Count > 0 ? snapshotParams
             : [_options.InitialPageParam];
 
         using var activity = QueryTelemetry.ActivitySource.StartActivity(QueryTelemetryTags.ActivityQueryFetch);
         activity?.SetTag(QueryTelemetryTags.TagQueryKey, _key.ToString());
         activity?.SetTag(QueryTelemetryTags.TagQueryName, _name);
-        activity?.SetTag(QueryTelemetryTags.TagTrigger, command.Trigger.ToTagValue());
-        activity?.SetTag(QueryTelemetryTags.TagDirection, ToTagValue(command.Direction));
+        activity?.SetTag(QueryTelemetryTags.TagTrigger, fetch.Trigger.ToTagValue());
+        activity?.SetTag(QueryTelemetryTags.TagDirection, ToTagValue(fetch.Direction));
 
         var stopwatch = Stopwatch.StartNew();
         var counter = new AttemptCounter();
@@ -467,43 +559,22 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
 
         try
         {
-            var didFetch = command.Direction switch
+            // Cancelled between being claimed and starting: do not call the fetcher at all.
+            linkedToken.ThrowIfCancellationRequested();
+
+            var didFetch = fetch.Direction switch
             {
                 FetchDirection.RefetchAll => await ExecuteRefetchAllAsync(
                         fetch,
-                        snapshotPages,
-                        snapshotParams,
-                        snapshotHasNext,
-                        snapshotHasPrev,
                         refetchParams!,
                         activity,
                         counter,
                         linkedToken
                     )
                     .ConfigureAwait(false),
-                FetchDirection.FetchNext => await ExecuteFetchNextAsync(
-                        fetch,
-                        snapshotPages,
-                        snapshotParams,
-                        snapshotHasNext,
-                        snapshotHasPrev,
-                        command.PageParam,
-                        activity,
-                        counter,
-                        linkedToken
-                    )
+                FetchDirection.FetchNext => await ExecuteFetchNextAsync(fetch, activity, counter, linkedToken)
                     .ConfigureAwait(false),
-                FetchDirection.FetchPrevious => await ExecuteFetchPreviousAsync(
-                        fetch,
-                        snapshotPages,
-                        snapshotParams,
-                        snapshotHasNext,
-                        snapshotHasPrev,
-                        command.PageParam,
-                        activity,
-                        counter,
-                        linkedToken
-                    )
+                FetchDirection.FetchPrevious => await ExecuteFetchPreviousAsync(fetch, activity, counter, linkedToken)
                     .ConfigureAwait(false),
                 _ => false,
             };
@@ -516,7 +587,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
                 // reporting a successful fetch that never took effect.
                 activity?.SetTag(QueryTelemetryTags.TagAttempts, counter.Attempts == 0 ? 0 : counter.Retries + 1);
                 activity?.SetStatus(ActivityStatusCode.Error, "cancelled");
-                _instrumentation.RecordFetchCancelled(_key, _name, stopwatch.Elapsed, command.Trigger);
+                _instrumentation.RecordFetchCancelled(_key, _name, stopwatch.Elapsed, fetch.Trigger);
                 return;
             }
 
@@ -524,7 +595,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
             activity?.SetTag(QueryTelemetryTags.TagAttempts, attempts);
             activity?.SetTag(QueryTelemetryTags.TagPages, refetchParams?.Count ?? 1);
             activity?.SetStatus(ActivityStatusCode.Ok);
-            _instrumentation.RecordFetchSuccess(_key, _name, stopwatch.Elapsed, attempts, command.Trigger);
+            _instrumentation.RecordFetchSuccess(_key, _name, stopwatch.Elapsed, attempts, fetch.Trigger);
         }
         catch (Exception) when (linkedToken.IsCancellationRequested)
         {
@@ -532,7 +603,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
 
             activity?.SetTag(QueryTelemetryTags.TagAttempts, counter.Attempts == 0 ? 0 : counter.Retries + 1);
             activity?.SetStatus(ActivityStatusCode.Error, "cancelled");
-            _instrumentation.RecordFetchCancelled(_key, _name, stopwatch.Elapsed, command.Trigger);
+            _instrumentation.RecordFetchCancelled(_key, _name, stopwatch.Elapsed, fetch.Trigger);
 
             // Only an explicit Cancel() rolls the state back. A run superseded by Switch() for a newer
             // command no longer owns the entry, so Settle publishes nothing for it — the newer run is
@@ -559,7 +630,7 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
             activity?.SetTag(QueryTelemetryTags.TagAttempts, attempts);
             activity?.SetTag(QueryTelemetryTags.TagErrorType, error.GetType().Name);
             activity?.SetStatus(ActivityStatusCode.Error, error.Message);
-            _instrumentation.RecordFetchFailure(_key, _name, stopwatch.Elapsed, error, attempts, command.Trigger);
+            _instrumentation.RecordFetchFailure(_key, _name, stopwatch.Elapsed, error, attempts, fetch.Trigger);
 
             Settle(
                 fetch,
@@ -574,27 +645,12 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
         }
 
         // An invalidation that arrived while this run was in flight was held back; honour it now.
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (!_disposed && _isStale && _activeFetch is null && _enabledSubscriberCount > 0)
             {
-                _command.OnNext(new FetchCommand(FetchDirection.RefetchAll, FetchTrigger.Invalidate));
+                StartFetch(FetchDirection.RefetchAll, FetchTrigger.Invalidate);
             }
-        }
-    }
-
-    /// <summary>Publishes a state of the run in progress, unless a newer run has taken over.</summary>
-    private bool Publish(object fetch, InfiniteQueryState<TData, TPageParam> state)
-    {
-        lock (_syncRoot)
-        {
-            if (_disposed || !ReferenceEquals(_activeFetch, fetch))
-            {
-                return false;
-            }
-
-            _state.OnNext(state);
-            return true;
         }
     }
 
@@ -604,13 +660,13 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
     /// published. Passing <paramref name="pages"/> commits them as the loaded pages and stamps freshness.
     /// </summary>
     private bool Settle(
-        object fetch,
+        Fetch fetch,
         InfiniteQueryState<TData, TPageParam> state,
         List<TData>? pages = null,
         List<TPageParam>? pageParams = null
     )
     {
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (!ReferenceEquals(_activeFetch, fetch))
             {
@@ -630,10 +686,11 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
                 _pages.AddRange(pages);
                 _pageParams.Clear();
                 _pageParams.AddRange(pageParams);
+                _pagesVersion++;
                 _lastSuccessAt = _scheduler.Now;
             }
 
-            _state.OnNext(state);
+            _state.Publish(state);
             return true;
         }
     }
@@ -678,32 +735,14 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
     }
 
     private async Task<bool> ExecuteRefetchAllAsync(
-        object fetch,
-        List<TData> snapshotPages,
-        List<TPageParam> snapshotParams,
-        bool snapshotHasNext,
-        bool snapshotHasPrev,
+        Fetch fetch,
         List<TPageParam> paramsToFetch,
         Activity? activity,
         AttemptCounter counter,
         CancellationToken ct
     )
     {
-        if (
-            !Publish(
-                fetch,
-                InfiniteQueryState<TData, TPageParam>.CreateFetching(
-                    snapshotPages,
-                    snapshotParams,
-                    snapshotHasNext,
-                    snapshotHasPrev
-                )
-            )
-        )
-        {
-            return false;
-        }
-
+        var snapshotPages = fetch.Pages;
         var newPages = new List<TData>(paramsToFetch.Count);
         var newParams = new List<TPageParam>(paramsToFetch.Count);
 
@@ -740,41 +779,21 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
     }
 
     private async Task<bool> ExecuteFetchNextAsync(
-        object fetch,
-        List<TData> snapshotPages,
-        List<TPageParam> snapshotParams,
-        bool snapshotHasNext,
-        bool snapshotHasPrev,
-        TPageParam nextParam,
+        Fetch fetch,
         Activity? activity,
         AttemptCounter counter,
         CancellationToken ct
     )
     {
-        if (
-            !Publish(
-                fetch,
-                InfiniteQueryState<TData, TPageParam>.CreateFetchingNext(
-                    snapshotPages,
-                    snapshotParams,
-                    snapshotHasNext,
-                    snapshotHasPrev
-                )
-            )
-        )
-        {
-            return false;
-        }
-
-        var page = await FetchPageAsync(nextParam, activity, counter, ct).ConfigureAwait(false);
+        var page = await FetchPageAsync(fetch.PageParam, activity, counter, ct).ConfigureAwait(false);
 
         // A fetcher that ignores its token returns normally after being cancelled or superseded.
         ct.ThrowIfCancellationRequested();
 
         // The run owns the entry from its snapshot until it settles, so the snapshot is still what is
         // loaded. Building the result from it leaves _pages untouched should anything below throw.
-        List<TData> newPages = [.. snapshotPages, page];
-        List<TPageParam> newParams = [.. snapshotParams, nextParam];
+        List<TData> newPages = [.. fetch.Pages, page];
+        List<TPageParam> newParams = [.. fetch.PageParams, fetch.PageParam];
 
         if (_options.MaxPages is { } maxPages && newPages.Count > maxPages)
         {
@@ -794,39 +813,19 @@ internal sealed class InfiniteQuery<TArgs, TData, TPageParam> : ICacheEntry
     }
 
     private async Task<bool> ExecuteFetchPreviousAsync(
-        object fetch,
-        List<TData> snapshotPages,
-        List<TPageParam> snapshotParams,
-        bool snapshotHasNext,
-        bool snapshotHasPrev,
-        TPageParam prevParam,
+        Fetch fetch,
         Activity? activity,
         AttemptCounter counter,
         CancellationToken ct
     )
     {
-        if (
-            !Publish(
-                fetch,
-                InfiniteQueryState<TData, TPageParam>.CreateFetchingPrevious(
-                    snapshotPages,
-                    snapshotParams,
-                    snapshotHasNext,
-                    snapshotHasPrev
-                )
-            )
-        )
-        {
-            return false;
-        }
-
-        var page = await FetchPageAsync(prevParam, activity, counter, ct).ConfigureAwait(false);
+        var page = await FetchPageAsync(fetch.PageParam, activity, counter, ct).ConfigureAwait(false);
 
         // A fetcher that ignores its token returns normally after being cancelled or superseded.
         ct.ThrowIfCancellationRequested();
 
-        List<TData> newPages = [page, .. snapshotPages];
-        List<TPageParam> newParams = [prevParam, .. snapshotParams];
+        List<TData> newPages = [page, .. fetch.Pages];
+        List<TPageParam> newParams = [fetch.PageParam, .. fetch.PageParams];
 
         if (_options.MaxPages is { } maxPages && newPages.Count > maxPages)
         {

@@ -7,15 +7,29 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
 {
     private static readonly IObservable<bool> AlwaysEnabled = Observable.Return(true);
 
+    // How often a cache write retries its updater outside the lock before running it under the lock.
+    private const int MaxOptimisticWrites = 10;
+
     /// <summary>
-    /// One request to fetch. A prefetch additionally carries the caller's token and the completion its
-    /// returned task waits on, so it can run through the same pipeline as every other fetch.
+    /// One fetch, from the moment it is claimed (see <see cref="StartFetch"/>). A prefetch additionally carries the
+    /// caller's token and the completion its returned task waits on.
     /// </summary>
-    private readonly record struct FetchRequest(
-        FetchTrigger Trigger,
-        CancellationToken CancellationToken = default,
-        TaskCompletionSource? Completion = null
-    );
+    private sealed class Fetch
+    {
+        public required FetchTrigger Trigger { get; init; }
+
+        public required CancellationToken PrefetchToken { get; init; }
+
+        public required TaskCompletionSource? Completion { get; init; }
+
+        /// <summary>Cancelled by <see cref="Cancel"/> and everything else that stops the entry's current fetch.</summary>
+        public required CancellationToken EntryToken { get; init; }
+
+        /// <summary>The data to carry forward while fetching and on failure.</summary>
+        public required TData? LastData { get; init; }
+
+        public required bool ShowChunks { get; init; }
+    }
 
     private readonly QueryKey _key;
     private readonly TArgs _args;
@@ -24,8 +38,8 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
     private readonly QueryInstrumentation _instrumentation;
     private readonly string _name;
     private CancellationTokenSource _cancellationTokenSource = new();
-    private readonly BehaviorSubject<QueryState<TData>> _state;
-    private readonly Subject<FetchRequest> _invalidate = new();
+    private readonly StateStream<QueryState<TData>> _state;
+    private readonly Subject<Fetch> _fetches = new();
     private readonly Subject<Unit> _unsubscribed = new();
     private readonly Subject<Unit> _subscribed = new();
     private readonly CompositeDisposable _subscriptions = [];
@@ -40,7 +54,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
     // Identity of the fetch that currently owns _state, or null when none is in flight. A fetch
     // publishes only while it is this one, so a superseded fetch whose fetcher ignores its token can
     // neither overwrite the newer fetch's state nor stamp freshness. Guarded by _syncRoot.
-    private object? _activeFetch;
+    private Fetch? _activeFetch;
 
     // Data is known to be out of date and no fetch for it has started yet: either nobody enabled is
     // subscribed (the next one to join fetches), or the invalidation arrived while a fetch was in
@@ -51,7 +65,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
     // The countdown that stops a running stream nobody observes (StreamedQueryOptions.CancelWhenUnobservedAfter),
     // and the fetch it stopped, which reopens for a subscriber once it has wound down. Guarded by _syncRoot.
     private IDisposable? _unobservedTimer;
-    private object? _cancelledUnobserved;
+    private Fetch? _cancelledUnobserved;
 
     public Query(
         QueryKey key,
@@ -69,11 +83,11 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
         _name = options.Name ?? (key.Parts.Count > 0 ? key.Parts[0].ToString() ?? "unknown" : "unknown");
 
         _state = options.InitialData is { } initial
-            ? new BehaviorSubject<QueryState<TData>>(QueryState<TData>.CreateSuccess(initial))
-            : new BehaviorSubject<QueryState<TData>>(QueryState<TData>.CreateIdle());
+            ? new(QueryState<TData>.CreateSuccess(initial), _syncRoot)
+            : new(QueryState<TData>.CreateIdle(), _syncRoot);
 
         _subscriptions.Add(
-            _invalidate.Select(request => Observable.FromAsync(ct => FetchAsync(request, ct))).Switch().Subscribe()
+            _fetches.Select(fetch => Observable.FromAsync(ct => RunFetchAsync(fetch, ct))).Switch().Subscribe()
         );
 
         if (options.RefetchInterval is { } interval)
@@ -177,7 +191,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
                 .DistinctUntilChanged()
                 .Subscribe(enabled =>
                 {
-                    lock (_syncRoot)
+                    using (_state.Enter())
                     {
                         if (enabled == countedAsEnabled || _disposed)
                         {
@@ -196,8 +210,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
 
                         if (_enabledSubscriberCount == 1 && _isStale && _activeFetch is null)
                         {
-                            _isStale = false;
-                            _invalidate.OnNext(new FetchRequest(FetchTrigger.Stale));
+                            StartFetch(FetchTrigger.Stale);
                         }
                     }
                 });
@@ -303,13 +316,62 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
         previous.Dispose();
     }
 
+    /// <summary>
+    /// Claims the entry for a new fetch and publishes <c>Fetching</c>. The fetcher is user code, so the fetch itself
+    /// only starts once the lock is released; whatever happens in between treats it as in flight already. Called
+    /// inside a <c>_state.Enter()</c> scope, on an entry that is not disposed.
+    /// </summary>
+    private void StartFetch(
+        FetchTrigger trigger,
+        CancellationToken prefetchToken = default,
+        TaskCompletionSource? completion = null
+    )
+    {
+        var stream = _options.Stream;
+        var current = _state.Value;
+
+        // A refetch that interrupts a stream must carry forward the last *completed* data, not the
+        // partial value the interrupted stream had folded so far.
+        var lastData =
+            stream is not null && (current.IsStreaming || current.IsFetching) ? current.LastData : current.CurrentData;
+
+        // The first fetch of a stream, and every refetch in Reset mode, shows chunks as they arrive and
+        // drops the previous data; Replace keeps showing the previous data until the new stream completes.
+        var showChunks = stream is not null && (stream.RefetchMode == StreamRefetchMode.Reset || lastData is null);
+
+        var fetch = new Fetch
+        {
+            Trigger = trigger,
+            PrefetchToken = prefetchToken,
+            Completion = completion,
+            EntryToken = _cancellationTokenSource.Token,
+            LastData = lastData,
+            ShowChunks = showChunks,
+        };
+
+        _activeFetch = fetch;
+        _isStale = false;
+        _state.Publish(QueryState<TData>.CreateFetching(showChunks ? null : lastData));
+
+        _state.Defer(() =>
+        {
+            _fetches.OnNext(fetch);
+
+            // An entry disposed in the meantime never runs the fetch, but its prefetch must not wait forever.
+            if (_disposed)
+            {
+                fetch.Completion?.TrySetResult();
+            }
+        });
+    }
+
     public void Refetch()
     {
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (!_disposed)
             {
-                _invalidate.OnNext(new FetchRequest(FetchTrigger.Manual));
+                StartFetch(FetchTrigger.Manual);
             }
         }
     }
@@ -318,7 +380,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
     {
         // Published under the lock, like every fetch state, so a write from another thread (a push
         // handler) can neither interleave with a fetch's OnNext nor hit a subject disposed by eviction.
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (_disposed)
             {
@@ -327,28 +389,64 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
 
             _lastSuccessAt = _scheduler.Now;
             _isStale = false;
-            _state.OnNext(QueryState<TData>.CreateSuccess(data, _state.Value.CurrentData));
+            _state.Publish(QueryState<TData>.CreateSuccess(data, _state.Value.CurrentData));
         }
     }
 
     public bool TryWrite(Func<TData?, TData?> write)
     {
-        CancellationTokenSource? superseded = null;
+        // The updater is user code, so it runs on a snapshot outside the lock, and again if the entry changed
+        // meanwhile. The last try holds the lock throughout: it cannot lose to other writers, and an updater
+        // that writes this very entry cannot make it retry forever.
+        for (var attempt = 1; attempt < MaxOptimisticWrites; attempt++)
+        {
+            if (TryWriteOnce(write, force: false) is { } written)
+            {
+                return written;
+            }
+        }
+
+        using (_state.Enter())
+        {
+            return TryWriteOnce(write, force: true) ?? false;
+        }
+    }
+
+    /// <summary>One try of <see cref="TryWrite"/>. Returns <c>null</c> when the entry changed meanwhile.</summary>
+    private bool? TryWriteOnce(Func<TData?, TData?> write, bool force)
+    {
+        QueryState<TData> current;
 
         lock (_syncRoot)
         {
-            // A running stream would overwrite the write with its next chunk, so it is not written at all.
-            if (_disposed || (_options.Stream is not null && _activeFetch is not null))
+            if (!CanWrite())
             {
                 return false;
             }
 
-            var current = _state.Value;
-            var previous = current.CurrentData ?? current.LastData;
+            current = _state.Value;
+        }
 
-            if (write(previous) is not { } data)
+        var previous = current.CurrentData ?? current.LastData;
+
+        if (write(previous) is not { } data)
+        {
+            return false;
+        }
+
+        CancellationTokenSource? superseded = null;
+
+        using (_state.Enter())
+        {
+            if (!CanWrite())
             {
                 return false;
+            }
+
+            // States are immutable and every change publishes a new one, so the same instance means no change.
+            if (!force && !ReferenceEquals(_state.Value, current))
+            {
+                return null;
             }
 
             // The written data is newer than whatever a fetch in flight will return, so the write takes
@@ -362,7 +460,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
 
             _lastSuccessAt = _scheduler.Now;
             _isStale = false;
-            _state.OnNext(QueryState<TData>.CreateSuccess(data, previous));
+            _state.Publish(QueryState<TData>.CreateSuccess(data, previous));
         }
 
         if (superseded is not null)
@@ -372,6 +470,9 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
         }
 
         return true;
+
+        // A running stream would overwrite the write with its next chunk, so it is not written at all.
+        bool CanWrite() => !_disposed && (_options.Stream is null || _activeFetch is null);
     }
 
     internal Task PrefetchAsync(CancellationToken ct = default)
@@ -383,7 +484,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
 
         TaskCompletionSource completion;
 
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (_disposed)
             {
@@ -397,7 +498,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
             }
 
             completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            _invalidate.OnNext(new FetchRequest(FetchTrigger.Prefetch, ct, completion));
+            StartFetch(FetchTrigger.Prefetch, ct, completion);
         }
 
         return completion.Task;
@@ -443,7 +544,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
             return;
         }
 
-        lock (_syncRoot)
+        using (_state.Enter())
         {
             if (_disposed)
             {
@@ -462,7 +563,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
             }
             else if (_enabledSubscriberCount > 0)
             {
-                _invalidate.OnNext(new FetchRequest(trigger));
+                StartFetch(trigger);
             }
             else
             {
@@ -517,88 +618,58 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
 
         _subscriptions.Dispose();
         cts.Cancel();
-        _invalidate.OnCompleted();
-        _invalidate.Dispose();
+
+        // Not disposed: a fetch claimed just before may still be handed over, which completion ignores.
+        _fetches.OnCompleted();
         _unsubscribed.OnCompleted();
         _unsubscribed.Dispose();
         _subscribed.OnCompleted();
         _subscribed.Dispose();
         cts.Dispose();
-        _state.OnCompleted();
         _state.Dispose();
     }
 
-    private async Task FetchAsync(FetchRequest request, CancellationToken cancellationToken)
+    private async Task RunFetchAsync(Fetch fetch, CancellationToken cancellationToken)
     {
         try
         {
-            await FetchAsync(request.Trigger, request.CancellationToken, cancellationToken).ConfigureAwait(false);
+            await FetchAsync(fetch, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            request.Completion?.TrySetResult();
+            fetch.Completion?.TrySetResult();
         }
     }
 
-    /// <param name="trigger">What caused the fetch; tagged on the span and metrics.</param>
-    /// <param name="prefetchToken">The caller's token when the fetch is a prefetch.</param>
+    /// <param name="fetch">The claimed fetch to run.</param>
     /// <param name="cancellationToken">Cancelled by <c>Switch()</c> when a newer fetch supersedes this one.</param>
-    private async Task FetchAsync(
-        FetchTrigger trigger,
-        CancellationToken prefetchToken,
-        CancellationToken cancellationToken
-    )
+    private async Task FetchAsync(Fetch fetch, CancellationToken cancellationToken)
     {
-        if (_disposed)
+        lock (_syncRoot)
         {
-            return;
+            // Superseded by a newer fetch or a cache write, or evicted, between being claimed and starting.
+            if (_disposed || !ReferenceEquals(_activeFetch, fetch))
+            {
+                return;
+            }
         }
+
+        var trigger = fetch.Trigger;
+        var prefetchToken = fetch.PrefetchToken;
+        var lastData = fetch.LastData;
+        var showChunks = fetch.ShowChunks;
+        var stream = _options.Stream;
 
         using var activity = QueryTelemetry.ActivitySource.StartActivity(QueryTelemetryTags.ActivityQueryFetch);
         activity?.SetTag(QueryTelemetryTags.TagQueryKey, _key.ToString());
         activity?.SetTag(QueryTelemetryTags.TagQueryName, _name);
         activity?.SetTag(QueryTelemetryTags.TagTrigger, trigger.ToTagValue());
 
-        var fetch = new object();
-        var stream = _options.Stream;
-        CancellationTokenSource currentSource;
-        CancellationTokenSource linkedSource;
-        TData? lastData;
-        bool showChunks;
-
-        lock (_syncRoot)
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            currentSource = _cancellationTokenSource;
-            linkedSource = CancellationTokenSource.CreateLinkedTokenSource(
-                cancellationToken,
-                currentSource.Token,
-                prefetchToken
-            );
-
-            var current = _state.Value;
-
-            // A refetch that interrupts a stream must carry forward the last *completed* data, not the
-            // partial value the interrupted stream had folded so far.
-            lastData =
-                stream is not null && (current.IsStreaming || current.IsFetching)
-                    ? current.LastData
-                    : current.CurrentData;
-
-            // The first fetch of a stream, and every refetch in Reset mode, shows chunks as they arrive and
-            // drops the previous data; Replace keeps showing the previous data until the new stream completes.
-            showChunks = stream is not null && (stream.RefetchMode == StreamRefetchMode.Reset || lastData is null);
-
-            _activeFetch = fetch;
-            _isStale = false;
-            _state.OnNext(QueryState<TData>.CreateFetching(showChunks ? null : lastData));
-        }
-
-        using var cts = linkedSource;
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken,
+            fetch.EntryToken,
+            prefetchToken
+        );
         var linkedToken = cts.Token;
         TData? shownChunk = null;
         var chunks = 0;
@@ -611,14 +682,14 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
         // Publishes a state of the fetch in progress, unless a newer fetch has taken over.
         bool Publish(QueryState<TData> state)
         {
-            lock (_syncRoot)
+            using (_state.Enter())
             {
                 if (_disposed || !ReferenceEquals(_activeFetch, fetch))
                 {
                     return false;
                 }
 
-                _state.OnNext(state);
+                _state.Publish(state);
                 return true;
             }
         }
@@ -629,7 +700,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
         // invalidates in response to it is not treated as invalidating a fetch still in flight.
         bool Settle(QueryState<TData> state, bool succeeded = false, bool refetchIfStale = true)
         {
-            lock (_syncRoot)
+            using (_state.Enter())
             {
                 if (!ReferenceEquals(_activeFetch, fetch))
                 {
@@ -649,7 +720,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
                 }
 
                 refetch = refetchIfStale && _isStale && _enabledSubscriberCount > 0;
-                _state.OnNext(state);
+                _state.Publish(state);
                 return true;
             }
         }
@@ -688,6 +759,9 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
 
         try
         {
+            // Cancelled between being claimed and starting: do not call the fetcher at all.
+            linkedToken.ThrowIfCancellationRequested();
+
             var data = await _options
                 .RetryHandler.ExecuteAsync(
                     ct =>
@@ -733,7 +807,7 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
             // Only an explicit cancel should surface as Idle. When the outer cancellationToken fired
             // instead, this fetch was superseded by Switch() for a newer one, which is already driving
             // _state — Settle publishes nothing then.
-            var prefetchCancelled = prefetchToken.IsCancellationRequested && !currentSource.IsCancellationRequested;
+            var prefetchCancelled = prefetchToken.IsCancellationRequested && !fetch.EntryToken.IsCancellationRequested;
             bool stoppedUnobserved;
 
             lock (_syncRoot)
@@ -777,11 +851,11 @@ internal sealed class Query<TArgs, TData> : ICacheEntry, IWritableEntry<TData>
 
         if (refetch)
         {
-            lock (_syncRoot)
+            using (_state.Enter())
             {
                 if (!_disposed && _isStale && _activeFetch is null)
                 {
-                    _invalidate.OnNext(new FetchRequest(FetchTrigger.Invalidate));
+                    StartFetch(FetchTrigger.Invalidate);
                 }
             }
         }

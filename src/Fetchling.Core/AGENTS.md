@@ -13,8 +13,17 @@ Internal implementation is `internal sealed`; the public surface is `IQueryClien
 
 All time uses the injected `IScheduler` (`QueryClientFactory.Create` defaults to `DefaultScheduler.Instance`; tests inject `TestScheduler`).
 
+**No user code runs under a lock**: not subscribers, fetchers, page-param delegates, `SetData` updaters, cancellation callbacks or loggers. `Query`, `InfiniteQuery`, `MutationCore`, `QueryCache` (its entry list) and both observers hold their state in a `StateStream<T>`, not a `BehaviorSubject<T>` (which replays under its own lock). A subscriber may need any other lock, including one inside an Rx operator, so calling it under ours deadlocks.
+- Use `using (_state.Enter())` instead of `lock` around anything that may publish or start a fetch; plain `lock` is fine for bookkeeping. `Publish` queues inside the scope, and the outermost scope delivers after releasing the lock.
+- Every subscriber gets each state in order, one at a time. `CurrentState` can be ahead of what a busy subscriber has received.
+- **A fetch is claimed, then started.** `StartFetch` sets `_activeFetch` and publishes `Fetching` in the scope, and hands the fetch to `Switch()` through `StateStream.Defer`, which runs after release, one at a time, in claim order (an older fetch must not cancel a newer one). Code in between (cancel, cache write, eviction) treats the fetch as in flight, so the fetch routine re-checks ownership and its token before calling the fetcher.
+- A deferred action queued while another thread runs one is run by that thread, in the `ExecutionContext` of the caller that queued it.
+- Page-param delegates and `SetData` updaters run on a snapshot and are retried if the entry changed. After 10 tries the last one does hold the lock, so it always ends; that is the only exception.
+- The injected `IScheduler` is called under locks and must not call back into Fetchling synchronously.
+- `docs/doc/guides/threading.md` is the consumer-facing side of this; keep it in step.
+
 **`Query`**
-- Fetches run through `Observable.FromAsync(...).Switch()`. **Never call the fetch routine directly**, including from `PrefetchAsync` (which joins a fetch in flight).
+- Fetches run through `Observable.FromAsync(...).Switch()`. **Only start one with `StartFetch`, never call the fetch routine directly**, including from `PrefetchAsync` (which joins a fetch in flight).
 - **No user code may throw out of the fetch routine**; it would fault the `Switch()` subscription and silently kill the entry.
 - **Fetch ownership:** `_activeFetch` identifies the one fetch owning `_state`; every published state goes through an ownership check under `_syncRoot`, so a superseded fetch (even one ignoring its token) publishes nothing and stamps no freshness.
 - **Public `Invalidate` ignores `StaleTime`** (TanStack semantics; mutations' `InvalidateKeys` go through it). Only `InvalidateIfStale` (`IQueryClient.InvalidateStale`, used by `<QueryRefreshMonitor>`), `InvalidateOnAttach` and `RefetchInterval` ticks respect it. `IsFresh()` is false while `_isStale` is set, so a forced invalidation isn't skipped by `PrefetchAsync` or the next observer. Same in `InfiniteQuery`.
@@ -28,12 +37,12 @@ All time uses the injected `IScheduler` (`QueryClientFactory.Create` defaults to
 - Each retry attempt restarts the fold from `InitialValue`; failure/cancel carries the shown partial data as `LastData`.
 
 **`InfiniteQuery`**
-- `FetchNextPage` / `FetchPreviousPage` resolve their page param *before* sending the command, so a no-op never cancels the run in flight and a throwing delegate surfaces to the caller, not the pipeline.
+- `FetchNextPage` / `FetchPreviousPage` resolve their page param *before* claiming the run, so a no-op never cancels the run in flight and a throwing delegate surfaces to the caller, not the pipeline.
 - A run builds its result from its snapshot and commits `_pages` only in `Settle`, while it still owns the entry. `RefetchAll` runs under a single fetch span.
 
 **Mutations** (`MutationCore<TArgs,TData,TProgress,TState>` holds the engine; `Mutation<…>` variants only supply state records)
 - Order: `OnMutate → Mutator → OnSuccess/OnFailure → OnSettled`. A throwing `OnMutate` fails the run; a throwing settle callback is logged and swallowed. Nothing may escape `ExecuteAsync`, or the pipeline dies.
-- Every emission goes through one `_gate` lock and only the active run (`_activeRun`) publishes, so a superseded run or stale retry can't overwrite newer state or report late progress.
+- Every emission is published under one `_gate` lock and only the active run (`_activeRun`) publishes, so a superseded run or stale retry can't overwrite newer state or report late progress.
 - **Don't derive one mutation shape by projecting the other's states**: `UiStateBinding` dedups by reference, so a projected stream re-notifies on every replay. Use the four `Create*` factories.
 - The `IProgress<T>` given to the mutator is the engine's synchronous one. Never use `System.Progress<T>` (it posts to the `SynchronizationContext` and can report after settling).
 
