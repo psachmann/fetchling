@@ -41,6 +41,7 @@ Then add the namespace to your `_Imports.razor`:
 |-----------|------|----------|-------------|
 | `Query` | `IQuery<TArgs, TData>` | Yes | The query to render. |
 | `Content` | `RenderFragment<TData>` | Yes | Rendered when the query succeeds. |
+| `Empty` | `RenderFragment` | No | Rendered on success when a [derived query](queries.md#deriving-a-query) has no result. Defaults to nothing. |
 | `Loading` | `RenderFragment` | No | Rendered while `Idle` or `Fetching`. Defaults to nothing. |
 | `Failure` | `RenderFragment<Exception>` | No | Rendered on `Failure`. Defaults to nothing. |
 
@@ -82,6 +83,7 @@ Same as `<Suspense>`:
 |-----------|------|----------|-------------|
 | `Query` | `IQuery<TArgs, TData>` | Yes | The query to render. |
 | `Content` | `RenderFragment<TData>` | Yes | Rendered when data is available (current or last). |
+| `Empty` | `RenderFragment` | No | Rendered when the latest result of a [derived query](queries.md#deriving-a-query) is empty, including during background refetches. Defaults to nothing. |
 | `Loading` | `RenderFragment` | No | Rendered only when there is no data at all. |
 | `Failure` | `RenderFragment<Exception>` | No | Rendered on `Failure` when no previous data exists. |
 
@@ -99,6 +101,7 @@ Use `<Transition>` when:
 | Initial load (no data yet) | Shows `Loading` | Shows `Loading` |
 | Background refetch (has old data) | Shows `Loading` | Shows old `Content` |
 | Success | Shows `Content` | Shows `Content` |
+| Success, derived query without a result | Shows `Empty` | Shows `Empty` |
 | Failure (has old data) | Shows `Failure` | Shows old `Content` |
 | Failure (no old data) | Shows `Failure` | Shows `Failure` |
 

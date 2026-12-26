@@ -101,6 +101,7 @@ All properties are read-only snapshots of the wrapped query's state; they update
 | `IsStreaming` | `bool` | `true` while a [streamed query](streamed-queries.md) is still receiving chunks; `Data` grows meanwhile. Always `false` for other queries. |
 | `IsIdle` / `IsSuccess` / `IsFailure` | `bool` | Status flags. |
 | `HasData` / `HasError` | `bool` | Null checks on `Data` / `Error`. |
+| `IsEmpty` | `bool` | `true` when the latest result of a [derived query](queries.md#deriving-a-query) is empty, including during re-fetches; `DisplayData` is `null` then. Always `false` for other queries. |
 | `CurrentState` | `QueryState<TData>` | The whole state record, for converters that need everything. |
 | `RefetchCommand` | `ICommand` | Calls `Refetch()`. Disabled while a fetch is in flight, or a stream is still receiving chunks. |
 | `CancelCommand` | `ICommand` | Calls `Cancel()`. Enabled only while a fetch is in flight, or a stream is still receiving chunks. |

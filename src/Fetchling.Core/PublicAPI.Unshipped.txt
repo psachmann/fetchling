@@ -12,8 +12,11 @@ Fetchling.Core.InfiniteQueryOptions<TArgs, TData, TPageParam>.PersistPageParam.i
 Fetchling.Core.QueryClientOptions.HydrationStaleTime.get -> System.TimeSpan
 Fetchling.Core.QueryClientOptions.HydrationStaleTime.set -> void
 Fetchling.Core.QueryClientPersistenceExtensions
+Fetchling.Core.QueryExtensions
 Fetchling.Core.QueryOptions<TArgs, TData>.Persist.get -> System.Text.Json.Serialization.Metadata.JsonTypeInfo<TData!>?
 Fetchling.Core.QueryOptions<TArgs, TData>.Persist.init -> void
+Fetchling.Core.QueryState<TData>.IsEmpty.get -> bool
 static Fetchling.Core.ExceptionTraceExtensions.GetTraceId(this System.Exception! exception) -> string?
 static Fetchling.Core.ExceptionTraceExtensions.TryGetTraceId(this System.Exception! exception, out string? traceId) -> bool
 static Fetchling.Core.QueryClientPersistenceExtensions.TryGetPersistence(this Fetchling.Core.IQueryClient! client, out Fetchling.Core.Hydration.IQueryCachePersistence? persistence) -> bool
+static Fetchling.Core.QueryExtensions.Map<TArgs, TData, TResult>(this Fetchling.Core.IQuery<TArgs, TData!>! query, System.Func<TData!, TResult?>! selector) -> Fetchling.Core.IQuery<TArgs, TResult!>!
