@@ -27,8 +27,8 @@
     <PackageVersion Include="MinVer" Version="8.0.0" />
     <PackageVersion Include="Radzen.Blazor" Version="13.4.1" />
     <PackageVersion Include="System.Reactive" Version="7.0.0" />
-    <PackageVersion Include="TUnit" Version="1.90.2" />
-    <PackageVersion Include="TUnit.Mocks" Version="1.90.2" />
-    <PackageVersion Include="TUnit.Mocks.Logging" Version="1.90.2" />
+    <PackageVersion Include="TUnit" Version="1.96.0" />
+    <PackageVersion Include="TUnit.Mocks" Version="1.96.0" />
+    <PackageVersion Include="TUnit.Mocks.Logging" Version="1.96.0" />
   </ItemGroup>
 </Project>
